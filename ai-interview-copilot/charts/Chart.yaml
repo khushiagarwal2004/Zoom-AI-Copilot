@@ -1,0 +1,15 @@
+apiVersion: v2
+name: ai-interview-copilot
+description: AI Interview Copilot - Phase 3 Kubernetes Deployment
+type: application
+version: 1.0.0
+appVersion: "3.0.0"
+maintainers:
+  - name: AI Interview Copilot Team
+    email: team@example.com
+keywords:
+  - ai
+  - interview
+  - copilot
+  - zoom
+  - llm

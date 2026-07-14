@@ -1,0 +1,72 @@
+version: "3.9"
+
+services:
+  # ============================================================================
+  # Redis - Hot session state, pub/sub for WebSocket fan-out
+  # ============================================================================
+  redis:
+    image: redis:7.2-alpine
+    container_name: copilot-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ============================================================================
+  # Postgres + pgvector - Durable storage + RAG for resume/JD
+  # ============================================================================
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: copilot-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot_secret
+      POSTGRES_DB: interview_copilot
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U copilot -d interview_copilot"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ============================================================================
+  # Backend API - FastAPI application
+  # ============================================================================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: copilot-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgresql://copilot:copilot_secret@postgres:5432/interview_copilot
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY:-}
+      - ZOOM_CLIENT_ID=${ZOOM_CLIENT_ID:-}
+      - ZOOM_CLIENT_SECRET=${ZOOM_CLIENT_SECRET:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-anthropic}
+      - MOCK_MODE=${MOCK_MODE:-false}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend:/app:ro  # Mount for development
+
+volumes:
+  redis_data:
+  postgres_data:

@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Interview Copilot - Zoom App SDK</title>
+    <script src="https://appssdk.zoom.us/sdk/latest/zoomapps-sdk.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            color: #eee;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container { max-width: 1400px; margin: 0 auto; }
+        h1 { color: #2d8cff; margin-bottom: 10px; font-size: 24px; }
+        .subtitle { opacity: 0.7; margin-bottom: 20px; }
+        
+        .status-bar {
+            background: #16213e;
+            border-radius: 12px;
+            padding: 15px 20px;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            flex-wrap: wrap;
+        }
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .status-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #666;
+        }
+        .status-dot.active { background: #00ff88; box-shadow: 0 0 10px #00ff88; }
+        .status-dot.error { background: #ff4444; }
+        .status-dot.pending { background: #ffd700; animation: pulse 1s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+        
+        .btn {
+            background: #2d8cff;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.2s;
+        }
+        .btn:hover { background: #1a6fd4; transform: translateY(-1px); }
+        .btn:disabled { background: #444; cursor: not-allowed; transform: none; }
+        .btn.danger { background: #ff4444; }
+        .btn.success { background: #00ff88; color: #1a1a2e; }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 400px;
+            gap: 20px;
+        }
+        @media (max-width: 1024px) {
+            .grid { grid-template-columns: 1fr; }
+        }
+        
+        .card {
+            background: #16213e;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 20px;
+        }
+        .card h3 {
+            color: #2d8cff;
+            margin-bottom: 15px;
+            font-size: 12px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+        
+        .question-box {
+            background: linear-gradient(135deg, #0f3460 0%, #16213e 100%);
+            border: 1px solid #2d8cff;
+            border-radius: 12px;
+            padding: 20px;
+            font-size: 20px;
+            color: #00ff88;
+            min-height: 80px;
+            display: flex;
+            align-items: center;
+        }
+        
+        .probe-list { max-height: 200px; overflow-y: auto; }
+        .probe-item {
+            background: #0f0f23;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 8px;
+            border-left: 3px solid #ffd700;
+            font-size: 14px;
+        }
+        
+        .notes-list { max-height: 250px; overflow-y: auto; }
+        .note-item {
+            background: #0f0f23;
+            border-radius: 8px;
+            padding: 12px;
+            margin-bottom: 8px;
+            font-size: 13px;
+        }
+        .note-item.strength { border-left: 3px solid #00ff88; }
+        .note-item.concern { border-left: 3px solid #ff4444; }
+        .note-item.competency { border-left: 3px solid #2d8cff; }
+        .note-type {
+            font-size: 10px;
+            text-transform: uppercase;
+            opacity: 0.6;
+            margin-bottom: 4px;
+        }
+        
+        .transcript-box {
+            background: #0f0f23;
+            border-radius: 8px;
+            padding: 15px;
+            max-height: 300px;
+            overflow-y: auto;
+            font-size: 13px;
+        }
+        .transcript-entry {
+            margin-bottom: 8px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid #1a1a2e;
+        }
+        .transcript-entry:last-child { border-bottom: none; }
+        .transcript-speaker {
+            font-weight: bold;
+            color: #2d8cff;
+            margin-right: 8px;
+        }
+        .transcript-speaker.candidate { color: #00ff88; }
+        .transcript-time {
+            font-size: 10px;
+            opacity: 0.5;
+        }
+        
+        .config-input {
+            width: 100%;
+            padding: 10px;
+            border-radius: 6px;
+            border: 1px solid #333;
+            background: #0f0f23;
+            color: #eee;
+            margin-bottom: 10px;
+        }
+        .config-label {
+            display: block;
+            font-size: 11px;
+            opacity: 0.7;
+            margin-bottom: 5px;
+        }
+        
+        .session-box {
+            background: #0f0f23;
+            padding: 10px;
+            border-radius: 6px;
+            font-family: monospace;
+            font-size: 11px;
+            word-break: break-all;
+            margin-bottom: 15px;
+        }
+        
+        .log-box {
+            background: #0f0f23;
+            border-radius: 8px;
+            padding: 10px;
+            max-height: 150px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 11px;
+        }
+        .log-entry { margin-bottom: 4px; }
+        .log-entry.error { color: #ff4444; }
+        .log-entry.success { color: #00ff88; }
+        .log-entry.info { color: #2d8cff; }
+        
+        .speaker-controls {
+            display: flex;
+            gap: 10px;
+            margin-top: 15px;
+        }
+        .speaker-btn {
+            flex: 1;
+            padding: 10px;
+            border-radius: 8px;
+            border: 2px solid #333;
+            background: transparent;
+            color: #eee;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .speaker-btn.active { border-color: #00ff88; background: rgba(0,255,136,0.1); }
+        .speaker-btn.recruiter { border-color: #2d8cff; }
+        .speaker-btn.recruiter.active { background: rgba(45,140,255,0.2); }
+        .speaker-btn.candidate { border-color: #00ff88; }
+        .speaker-btn.candidate.active { background: rgba(0,255,136,0.2); }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🎙️ AI Interview Copilot</h1>
+        <p class="subtitle">Real-time AI assistance powered by Zoom SDK + Deepgram</p>
+        
+        <!-- Status Bar -->
+        <div class="status-bar">
+            <div class="status-item">
+                <div class="status-dot" id="zoomStatus"></div>
+                <span>Zoom SDK: <span id="zoomStatusText">Not connected</span></span>
+            </div>
+            <div class="status-item">
+                <div class="status-dot" id="deepgramStatus"></div>
+                <span>Deepgram: <span id="deepgramStatusText">Not connected</span></span>
+            </div>
+            <div class="status-item">
+                <div class="status-dot" id="backendStatus"></div>
+                <span>Backend: <span id="backendStatusText">Not connected</span></span>
+            </div>
+            <div style="flex: 1;"></div>
+            <div class="session-box" id="sessionInfo" style="min-width: 200px;">Session: ---</div>
+        </div>
+        
+        <!-- Configuration -->
+        <div class="card" id="configCard">
+            <h3>⚙️ Configuration</h3>
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 15px;">
+                <div>
+                    <label class="config-label">Backend URL</label>
+                    <input type="text" class="config-input" id="backendUrl" value="http://localhost:8000">
+                </div>
+                <div>
+                    <label class="config-label">Deepgram API Key</label>
+                    <input type="password" class="config-input" id="deepgramKey" placeholder="Your Deepgram API Key">
+                </div>
+                <div>
+                    <label class="config-label">Meeting Context</label>
+                    <select class="config-input" id="meetingRole">
+                        <option value="recruiter">I am the Recruiter</option>
+                        <option value="observer">I am an Observer</option>
+                    </select>
+                </div>
+            </div>
+            <div style="margin-top: 15px;">
+                <button class="btn success" id="connectBtn" onclick="initializeApp()">Connect to Meeting</button>
+                <button class="btn danger" id="disconnectBtn" onclick="disconnectAll()" disabled>Disconnect</button>
+            </div>
+        </div>
+        
+        <!-- Main Content -->
+        <div class="grid">
+            <!-- Left Column -->
+            <div>
+                <!-- Suggested Question -->
+                <div class="card">
+                    <h3>💡 Suggested Next Question</h3>
+                    <div class="question-box" id="suggestedQuestion">
+                        Connect to meeting to see AI suggestions...
+                    </div>
+                </div>
+                
+                <!-- Follow-up Probes -->
+                <div class="card">
+                    <h3>🔍 Follow-up Probes</h3>
+                    <div class="probe-list" id="followupProbes">
+                        <div class="probe-item">Probing questions will appear here based on candidate responses...</div>
+                    </div>
+                </div>
+                
+                <!-- Transcript -->
+                <div class="card">
+                    <h3>📝 Live Transcript</h3>
+                    <div class="transcript-box" id="transcript">
+                        <div class="transcript-entry">
+                            <span class="transcript-time">Waiting for speech...</span>
+                        </div>
+                    </div>
+                    <div class="speaker-controls">
+                        <button class="speaker-btn recruiter active" id="btnRecruiter" onclick="setSpeaker('recruiter')">
+                            🎤 Recruiter Speaking
+                        </button>
+                        <button class="speaker-btn candidate" id="btnCandidate" onclick="setSpeaker('candidate')">
+                            👤 Candidate Speaking
+                        </button>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Right Column -->
+            <div>
+                <!-- Notes -->
+                <div class="card">
+                    <h3>📋 Interview Notes</h3>
+                    <div class="notes-list" id="notes">
+                        <div class="note-item">Notes will be generated automatically...</div>
+                    </div>
+                </div>
+                
+                <!-- Skills -->
+                <div class="card">
+                    <h3>🎯 Skills Assessment</h3>
+                    <div class="notes-list" id="skills">
+                        <div class="note-item competency">Skills will be assessed during the interview...</div>
+                    </div>
+                </div>
+                
+                <!-- Reminders -->
+                <div class="card">
+                    <h3>⏰ Reminders</h3>
+                    <div class="notes-list" id="reminders">
+                        <div class="note-item concern">Mandatory HR questions not yet covered</div>
+                    </div>
+                </div>
+                
+                <!-- Debug Log -->
+                <div class="card">
+                    <h3>🔧 Debug Log</h3>
+                    <div class="log-box" id="debugLog">
+                        <div class="log-entry info">System ready</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        // =========================================================================
+        // State Management
+        // =========================================================================
+        let state = {
+            sessionId: null,
+            currentSpeaker: 'recruiter',
+            isInitialized: false,
+            zoomContext: null,
+            deepgramSocket: null,
+            backendSocket: null,
+            mediaStream: null,
+            audioContext: null,
+            transcriptSequence: 0
+        };
+        
+        // =========================================================================
+        // Logging
+        // =========================================================================
+        function log(message, type = 'info') {
+            const logBox = document.getElementById('debugLog');
+            const time = new Date().toLocaleTimeString();
+            const entry = document.createElement('div');
+            entry.className = `log-entry ${type}`;
+            entry.textContent = `[${time}] ${message}`;
+            logBox.appendChild(entry);
+            logBox.scrollTop = logBox.scrollHeight;
+            console.log(`[${type}] ${message}`);
+        }
+        
+        // =========================================================================
+        // Status Updates
+        // =========================================================================
+        function updateStatus(element, text, status) {
+            const dot = document.getElementById(element + 'Status');
+            const textEl = document.getElementById(element + 'StatusText');
+            dot.className = 'status-dot ' + status;
+            textEl.textContent = text;
+        }
+        
+        // =========================================================================
+        // Zoom SDK Integration
+        // =========================================================================
+        async function initializeZoomSDK() {
+            log('Initializing Zoom SDK...', 'info');
+            
+            try {
+                // Check if running inside Zoom
+                if (typeof zoomSdk === 'undefined') {
+                    log('Not running inside Zoom client, using browser mode', 'info');
+                    updateStatus('zoom', 'Browser Mode', 'active');
+                    return true;
+                }
+                
+                // Configure Zoom SDK
+                const config = {
+                    popoutSize: { width: 400, height: 600 },
+                    capabilities: [
+                        'browserAudio',
+                        'meetingContext',
+                        'getUserContext',
+                        'sendAppInvitationToAllParticipants',
+                        'getMeetingParticipants'
+                    ]
+                };
+                
+                const result = await zoomSdk.config(config);
+                log('Zoom SDK configured: ' + JSON.stringify(result), 'success');
+                
+                // Get meeting context
+                const meetingContext = await zoomSdk.getMeetingContext();
+                state.zoomContext = meetingContext;
+                log('Meeting context: ' + JSON.stringify(meetingContext), 'info');
+                
+                // Get user context
+                const userContext = await zoomSdk.getUserContext();
+                log('User context: ' + JSON.stringify(userContext), 'info');
+                
+                // Listen for events
+                zoomSdk.onMeetingJoin((event) => {
+                    log('Meeting joined: ' + JSON.stringify(event), 'success');
+                });
+                
+                zoomSdk.onMeetingLeave((event) => {
+                    log('Meeting left: ' + JSON.stringify(event), 'info');
+                    disconnectAll();
+                });
+                
+                updateStatus('zoom', 'Connected', 'active');
+                return true;
+                
+            } catch (error) {
+                log('Zoom SDK error: ' + error.message, 'error');
+                updateStatus('zoom', 'Error: ' + error.message, 'error');
+                return false;
+            }
+        }
+        
+        // =========================================================================
+        // Deepgram STT Integration
+        // =========================================================================
+        async function connectDeepgram() {
+            const apiKey = document.getElementById('deepgramKey').value;
+            
+            if (!apiKey) {
+                log('Deepgram API key required', 'error');
+                updateStatus('deepgram', 'API Key Required', 'error');
+                return false;
+            }
+            
+            log('Connecting to Deepgram...', 'info');
+            updateStatus('deepgram', 'Connecting...', 'pending');
+            
+            try {
+                // Create WebSocket connection to Deepgram
+                const deepgramUrl = 'wss://api.deepgram.com/v1/listen?' + new URLSearchParams({
+                    encoding: 'linear16',
+                    sample_rate: '16000',
+                    channels: '1',
+                    punctuate: 'true',
+                    diarize: 'true',
+                    smart_format: 'true',
+                    model: 'nova-2',
+                    language: 'en-US'
+                });
+                
+                state.deepgramSocket = new WebSocket(deepgramUrl, ['token', apiKey]);
+                
+                state.deepgramSocket.onopen = () => {
+                    log('Deepgram connected!', 'success');
+                    updateStatus('deepgram', 'Connected', 'active');
+                };
+                
+                state.deepgramSocket.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    handleDeepgramMessage(data);
+                };
+                
+                state.deepgramSocket.onerror = (error) => {
+                    log('Deepgram error: ' + error.message, 'error');
+                    updateStatus('deepgram', 'Error', 'error');
+                };
+                
+                state.deepgramSocket.onclose = () => {
+                    log('Deepgram disconnected', 'info');
+                    updateStatus('deepgram', 'Disconnected', '');
+                };
+                
+                return true;
+                
+            } catch (error) {
+                log('Deepgram connection failed: ' + error.message, 'error');
+                updateStatus('deepgram', 'Failed', 'error');
+                return false;
+            }
+        }
+        
+        function handleDeepgramMessage(data) {
+            if (data.type === 'Results' && data.channel) {
+                const alternatives = data.channel.alternatives;
+                if (alternatives && alternatives.length > 0) {
+                    const transcript = alternatives[0].transcript;
+                    const isFinal = data.is_final;
+                    
+                    if (transcript && isFinal) {
+                        // Get speaker from Deepgram diarization
+                        let speaker = state.currentSpeaker;
+                        if (alternatives[0].words && alternatives[0].words.length > 0) {
+                            const speakerId = alternatives[0].words[0].speaker;
+                            // Map speaker ID to role (you can customize this)
+                            speaker = state.currentSpeaker;
+                        }
+                        
+                        log(`Transcript (${speaker}): ${transcript}`, 'success');
+                        sendTranscriptToBackend(transcript, speaker);
+                    }
+                }
+            }
+        }
+        
+        // =========================================================================
+        // Audio Capture
+        // =========================================================================
+        async function startAudioCapture() {
+            log('Starting audio capture...', 'info');
+            
+            try {
+                // Request microphone access
+                state.mediaStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        sampleRate: 16000,
+                        channelCount: 1
+                    }
+                });
+                
+                log('Microphone access granted', 'success');
+                
+                // Create audio context
+                state.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 16000
+                });
+                
+                const source = state.audioContext.createMediaStreamSource(state.mediaStream);
+                
+                // Create script processor for raw audio
+                const processor = state.audioContext.createScriptProcessor(4096, 1, 1);
+                
+                processor.onaudioprocess = (event) => {
+                    if (state.deepgramSocket && state.deepgramSocket.readyState === WebSocket.OPEN) {
+                        const inputData = event.inputBuffer.getChannelData(0);
+                        
+                        // Convert float32 to int16
+                        const pcmData = new Int16Array(inputData.length);
+                        for (let i = 0; i < inputData.length; i++) {
+                            const s = Math.max(-1, Math.min(1, inputData[i]));
+                            pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                        }
+                        
+                        // Send to Deepgram
+                        state.deepgramSocket.send(pcmData.buffer);
+                    }
+                };
+                
+                source.connect(processor);
+                processor.connect(state.audioContext.destination);
+                
+                log('Audio capture started', 'success');
+                return true;
+                
+            } catch (error) {
+                log('Audio capture error: ' + error.message, 'error');
+                return false;
+            }
+        }
+        
+        // =========================================================================
+        // Backend Integration
+        // =========================================================================
+        async function createSession() {
+            const backendUrl = document.getElementById('backendUrl').value;
+            
+            log('Creating session...', 'info');
+            updateStatus('backend', 'Creating session...', 'pending');
+            
+            try {
+                const response = await fetch(`${backendUrl}/sessions`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        job_description: 'Software Engineer position requiring strong coding and system design skills.',
+                        resume_text: 'Candidate background will be assessed during interview.',
+                        mandatory_hr_questions: [
+                            'Are you legally authorized to work in this country?',
+                            'What are your salary expectations?'
+                        ],
+                        company_guidelines: 'Be respectful and thorough. Allow 45-60 minutes.'
+                    })
+                });
+                
+                if (!response.ok) {
+                    throw new Error('Failed to create session');
+                }
+                
+                const data = await response.json();
+                state.sessionId = data.session_id;
+                
+                log('Session created: ' + state.sessionId, 'success');
+                document.getElementById('sessionInfo').textContent = 'Session: ' + state.sessionId.substring(0, 8) + '...';
+                
+                // Connect WebSocket
+                connectBackendWebSocket();
+                
+                return true;
+                
+            } catch (error) {
+                log('Session creation failed: ' + error.message, 'error');
+                updateStatus('backend', 'Failed', 'error');
+                return false;
+            }
+        }
+        
+        function connectBackendWebSocket() {
+            const backendUrl = document.getElementById('backendUrl').value;
+            const wsUrl = backendUrl.replace('http', 'ws') + '/ws/' + state.sessionId;
+            
+            log('Connecting to backend WebSocket...', 'info');
+            
+            state.backendSocket = new WebSocket(wsUrl);
+            
+            state.backendSocket.onopen = () => {
+                log('Backend WebSocket connected!', 'success');
+                updateStatus('backend', 'Connected', 'active');
+            };
+            
+            state.backendSocket.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleBackendMessage(data);
+            };
+            
+            state.backendSocket.onerror = (error) => {
+                log('Backend WebSocket error', 'error');
+                updateStatus('backend', 'Error', 'error');
+            };
+            
+            state.backendSocket.onclose = () => {
+                log('Backend WebSocket closed', 'info');
+                updateStatus('backend', 'Disconnected', '');
+            };
+        }
+        
+        function handleBackendMessage(data) {
+            if (data.type === 'state_snapshot') {
+                const s = data.state;
+                
+                // Update suggested question
+                if (s.suggested_next_question) {
+                    document.getElementById('suggestedQuestion').textContent = s.suggested_next_question;
+                }
+                
+                // Update follow-up probes
+                if (s.followup_probes && s.followup_probes.length > 0) {
+                    document.getElementById('followupProbes').innerHTML = s.followup_probes
+                        .map(p => `<div class="probe-item">${p}</div>`)
+                        .join('');
+                }
+                
+                // Update notes
+                if (s.notes && s.notes.length > 0) {
+                    document.getElementById('notes').innerHTML = s.notes
+                        .map(n => `<div class="note-item ${n.category || ''}"><div class="note-type">${n.category || 'Note'}</div>${n.text}</div>`)
+                        .join('');
+                }
+                
+                // Update transcript
+                if (s.transcript && s.transcript.length > 0) {
+                    const last20 = s.transcript.slice(-20);
+                    document.getElementById('transcript').innerHTML = last20
+                        .map(t => {
+                            const time = new Date().toLocaleTimeString();
+                            return `<div class="transcript-entry">
+                                <span class="transcript-speaker ${t.speaker}">${t.speaker}:</span>
+                                <span class="transcript-time">${time}</span>
+                                <div>${t.text}</div>
+                            </div>`;
+                        })
+                        .join('');
+                }
+            }
+            
+            if (data.type === 'agent_result') {
+                log(`Agent ${data.agent}: ${JSON.stringify(data.payload).substring(0, 50)}...`, 'info');
+            }
+        }
+        
+        async function sendTranscriptToBackend(text, speaker) {
+            if (!state.sessionId) return;
+            
+            const backendUrl = document.getElementById('backendUrl').value;
+            
+            try {
+                await fetch(`${backendUrl}/sessions/${state.sessionId}/transcript`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        speaker: speaker,
+                        text: text,
+                        sequence_no: state.transcriptSequence++
+                    })
+                });
+            } catch (error) {
+                log('Failed to send transcript: ' + error.message, 'error');
+            }
+        }
+        
+        // =========================================================================
+        // Speaker Control
+        // =========================================================================
+        function setSpeaker(speaker) {
+            state.currentSpeaker = speaker;
+            
+            document.getElementById('btnRecruiter').classList.toggle('active', speaker === 'recruiter');
+            document.getElementById('btnCandidate').classList.toggle('active', speaker === 'candidate');
+            
+            log(`Speaker set to: ${speaker}`, 'info');
+        }
+        
+        // =========================================================================
+        // Main Controls
+        // =========================================================================
+        async function initializeApp() {
+            log('Starting initialization...', 'info');
+            
+            document.getElementById('connectBtn').disabled = true;
+            
+            // 1. Initialize Zoom SDK
+            await initializeZoomSDK();
+            
+            // 2. Create backend session
+            if (!await createSession()) {
+                document.getElementById('connectBtn').disabled = false;
+                return;
+            }
+            
+            // 3. Connect to Deepgram
+            if (!await connectDeepgram()) {
+                document.getElementById('connectBtn').disabled = false;
+                return;
+            }
+            
+            // 4. Start audio capture
+            if (!await startAudioCapture()) {
+                document.getElementById('connectBtn').disabled = false;
+                return;
+            }
+            
+            state.isInitialized = true;
+            document.getElementById('disconnectBtn').disabled = false;
+            
+            log('🎉 Initialization complete! Start speaking...', 'success');
+        }
+        
+        function disconnectAll() {
+            log('Disconnecting...', 'info');
+            
+            // Close Deepgram
+            if (state.deepgramSocket) {
+                state.deepgramSocket.close();
+                state.deepgramSocket = null;
+            }
+            
+            // Close backend WebSocket
+            if (state.backendSocket) {
+                state.backendSocket.close();
+                state.backendSocket = null;
+            }
+            
+            // Stop audio
+            if (state.mediaStream) {
+                state.mediaStream.getTracks().forEach(t => t.stop());
+                state.mediaStream = null;
+            }
+            
+            if (state.audioContext) {
+                state.audioContext.close();
+                state.audioContext = null;
+            }
+            
+            state.isInitialized = false;
+            state.sessionId = null;
+            
+            document.getElementById('connectBtn').disabled = false;
+            document.getElementById('disconnectBtn').disabled = true;
+            document.getElementById('sessionInfo').textContent = 'Session: ---';
+            
+            log('Disconnected', 'info');
+        }
+        
+        // Keyboard shortcuts
+        document.addEventListener('keydown', (e) => {
+            if (!state.isInitialized) return;
+            
+            if (e.key === 'r' || e.key === 'R') {
+                setSpeaker('recruiter');
+            } else if (e.key === 'c' || e.key === 'C') {
+                setSpeaker('candidate');
+            }
+        });
+    </script>
+</body>
+</html>
