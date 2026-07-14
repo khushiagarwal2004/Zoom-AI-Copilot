@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Interview Copilot — Phase 1 Test Dashboard</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, sans-serif; background: #0f1115; color: #e6e6e6; margin: 0; padding: 24px; }
+  h1 { font-size: 18px; color: #9aa4b2; font-weight: 600; }
+  .row { display: flex; gap: 10px; margin-bottom: 16px; }
+  input { flex: 1; background: #1a1d24; border: 1px solid #2a2f3a; color: #e6e6e6; padding: 8px 10px; border-radius: 6px; }
+  button { background: #4f6bed; color: white; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: #1a1d24; border: 1px solid #2a2f3a; border-radius: 8px; padding: 14px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #7a8494; margin: 0 0 10px; }
+  .question { font-size: 16px; color: #7ee787; }
+  .probe, .note { padding: 6px 0; border-bottom: 1px solid #2a2f3a; font-size: 14px; }
+  .transcript-line { font-size: 13px; margin-bottom: 4px; }
+  .speaker-candidate { color: #79c0ff; }
+  .speaker-recruiter { color: #d2a8ff; }
+  .status { font-size: 12px; color: #7a8494; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+  <h1>AI Interview Copilot — Phase 1</h1>
+  <div class="row">
+    <input id="sessionId" placeholder="Paste session_id here (from simulate_interview.py output)" />
+    <button onclick="connect()">Connect</button>
+  </div>
+  <div class="status" id="status">Not connected.</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Suggested Next Question</h2>
+      <div class="question" id="nextQuestion">—</div>
+    </div>
+    <div class="card">
+      <h2>Follow-up Probes</h2>
+      <div id="probes"></div>
+    </div>
+    <div class="card">
+      <h2>Notes</h2>
+      <div id="notes"></div>
+    </div>
+    <div class="card">
+      <h2>Transcript</h2>
+      <div id="transcript"></div>
+    </div>
+  </div>
+
+<script>
+  const WS_BASE = "ws://localhost:8000/ws/";
+  let socket = null;
+
+  function connect() {
+    const sid = document.getElementById("sessionId").value.trim();
+    if (!sid) return;
+    if (socket) socket.close();
+
+    socket = new WebSocket(WS_BASE + sid);
+    const status = document.getElementById("status");
+
+    socket.onopen = () => status.textContent = "Connected to session " + sid;
+    socket.onclose = () => status.textContent = "Disconnected.";
+    socket.onerror = () => status.textContent = "Connection error.";
+
+    socket.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "state_snapshot") {
+        renderState(msg.state);
+      } else if (msg.type === "agent_result") {
+        console.log("agent_result", msg.agent, msg.payload);
+      }
+    };
+  }
+
+  function renderState(state) {
+    document.getElementById("nextQuestion").textContent = state.suggested_next_question || "—";
+
+    const probes = document.getElementById("probes");
+    probes.innerHTML = "";
+    (state.followup_probes || []).forEach(p => {
+      const div = document.createElement("div");
+      div.className = "probe";
+      div.textContent = p;
+      probes.appendChild(div);
+    });
+
+    const notes = document.getElementById("notes");
+    notes.innerHTML = "";
+    (state.notes || []).forEach(n => {
+      const div = document.createElement("div");
+      div.className = "note";
+      div.textContent = `[${n.category}] ${n.content}`;
+      notes.appendChild(div);
+    });
+
+    const transcript = document.getElementById("transcript");
+    transcript.innerHTML = "";
+    (state.transcript || []).forEach(c => {
+      const div = document.createElement("div");
+      div.className = "transcript-line speaker-" + c.speaker;
+      div.textContent = `${c.speaker}: ${c.text}`;
+      transcript.appendChild(div);
+    });
+  }
+</script>
+</body>
+</html>

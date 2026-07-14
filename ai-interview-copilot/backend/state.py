@@ -1,0 +1,452 @@
+"""
+Redis-backed session state store for Phase 2.
+
+Replaces the in-memory dict from Phase 1 with Redis for hot rolling state,
+providing distributed access and pub/sub capabilities for WebSocket fan-out.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator
+import threading
+import redis.asyncio as redis
+from pydantic import BaseModel
+import os
+from config import settings
+from models import AgentOutput, InterviewContext, InterviewState, TranscriptChunk
+
+logger = logging.getLogger(__name__)
+
+TRANSCRIPT_WINDOW = 50  # keep last N utterances, mirrors LTRIM in the spec
+SESSION_TTL = 86400  # 24 hours TTL for session data
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class RedisSessionStore:
+    """Redis-backed session store with pub/sub for real-time updates.
+
+    Keys used:
+    - session:{sid}:state - Hash containing session state
+    - session:{sid}:transcript - List of transcript chunks (rolling window)
+    - session:{sid}:transcript_seq - Counter for transcript sequence numbers
+    - session:{sid}:updates - Pub/sub channel for real-time updates
+    """
+
+    def __init__(self) -> None:
+        self._client: redis.Redis | None = None
+        self._pubsub: redis.client.PubSub | None = None
+
+    async def initialize(self) -> None:
+        """Initialize Redis connection."""
+        if self._client is not None:
+            return
+
+        self._client = redis.from_url(
+            settings.redis_url,
+            encoding="utf-8",
+            decode_responses=True,
+        )
+        logger.info("Redis connection established")
+
+    async def close(self) -> None:
+        """Close Redis connection."""
+        if self._pubsub:
+            await self._pubsub.close()
+            self._pubsub = None
+        if self._client:
+            await self._client.close()
+            self._client = None
+            logger.info("Redis connection closed")
+
+    def _get_client(self) -> redis.Redis:
+        """Get Redis client, initializing if needed."""
+        if self._client is None:
+            raise RuntimeError("Redis not initialized. Call initialize() first.")
+        return self._client
+
+    # =========================================================================
+    # Session Lifecycle
+    # =========================================================================
+
+    async def create_session(
+        self, context: InterviewContext | None = None
+    ) -> InterviewState:
+        """Create a new session with optional context."""
+        state = InterviewState(context=context or InterviewContext())
+        client = self._get_client()
+
+        # Store session state as hash
+        key = f"session:{state.session_id}:state"
+        await client.hset(key, mapping={
+            "session_id": state.session_id,
+            "job_description": state.context.job_description,
+            "resume_text": state.context.resume_text,
+            "mandatory_hr_questions": json.dumps(state.context.mandatory_hr_questions),
+            "company_guidelines": state.context.company_guidelines,
+            "suggested_next_question": "",
+            "created_at": state.created_at.isoformat(),
+            "updated_at": state.updated_at.isoformat(),
+        })
+        await client.expire(key, SESSION_TTL)
+
+        # Initialize transcript list
+        transcript_key = f"session:{state.session_id}:transcript"
+        await client.expire(transcript_key, SESSION_TTL)
+
+        # Initialize sequence counter
+        seq_key = f"session:{state.session_id}:transcript_seq"
+        await client.set(seq_key, "-1", ex=SESSION_TTL)
+
+        logger.debug(f"Created session {state.session_id}")
+        return state
+
+    async def get(self, session_id: str) -> InterviewState | None:
+        """Get session state."""
+        client = self._get_client()
+        key = f"session:{session_id}:state"
+
+        data = await client.hgetall(key)
+        if not data:
+            return None
+
+        # Get transcript
+        transcript = await self._get_transcript(session_id, client)
+
+        # Get asked questions
+        asked_key = f"session:{session_id}:asked_questions"
+        asked_questions = await client.lrange(asked_key, 0, -1)
+
+        # Get followup probes
+        probes_key = f"session:{session_id}:followup_probes"
+        probes = await client.lrange(probes_key, 0, -1)
+
+        # Get notes
+        notes_key = f"session:{session_id}:notes"
+        notes_raw = await client.lrange(notes_key, 0, -1)
+        notes = [json.loads(n) for n in notes_raw] if notes_raw else []
+
+        return InterviewState(
+            session_id=data.get("session_id", session_id),
+            context=InterviewContext(
+                job_description=data.get("job_description", ""),
+                resume_text=data.get("resume_text", ""),
+                mandatory_hr_questions=json.loads(data.get("mandatory_hr_questions", "[]")),
+                company_guidelines=data.get("company_guidelines", ""),
+            ),
+            transcript=transcript,
+            asked_questions=list(asked_questions),
+            suggested_next_question=data.get("suggested_next_question") or None,
+            followup_probes=list(probes),
+            notes=notes,
+            agent_log=[],  # Agent logs are stored in Postgres
+            created_at=datetime.fromisoformat(data["created_at"]) if data.get("created_at") else _now(),
+            updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else _now(),
+        )
+
+    async def require(self, session_id: str) -> InterviewState:
+        """Get session or raise error."""
+        state = await self.get(session_id)
+        if state is None:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        return state
+
+    async def exists(self, session_id: str) -> bool:
+        """Check if session exists."""
+        client = self._get_client()
+        return await client.exists(f"session:{session_id}:state") > 0
+
+    # =========================================================================
+    # Transcript Operations
+    # =========================================================================
+
+    async def _get_transcript(
+        self, session_id: str, client: redis.Redis
+    ) -> list[TranscriptChunk]:
+        """Get transcript chunks from Redis."""
+        key = f"session:{session_id}:transcript"
+        chunks = await client.lrange(key, 0, -1)
+        return [
+            TranscriptChunk(**json.loads(chunk))
+            for chunk in reversed(chunks)  # Redis LRANGE returns newest first
+        ]
+
+    async def append_transcript(self, chunk: TranscriptChunk) -> InterviewState:
+        """Append a transcript chunk."""
+        client = self._get_client()
+        key = f"session:{chunk.session_id}:transcript"
+
+        # Get and increment sequence number
+        seq_key = f"session:{chunk.session_id}:transcript_seq"
+        seq_no = await client.incr(seq_key)
+        chunk.sequence_no = seq_no
+
+        # Add to list (LPUSH for newest first)
+        await client.lpush(key, chunk.model_dump_json())
+        # Trim to window size
+        await client.ltrim(key, 0, TRANSCRIPT_WINDOW - 1)
+        await client.expire(key, SESSION_TTL)
+
+        # Update session updated_at
+        state_key = f"session:{chunk.session_id}:state"
+        await client.hset(state_key, "updated_at", _now().isoformat())
+
+        return await self.require(chunk.session_id)
+
+    async def get_transcript_window(
+        self, session_id: str, window_size: int = 10
+    ) -> list[TranscriptChunk]:
+        """Get the last N transcript chunks."""
+        client = self._get_client()
+        key = f"session:{session_id}:transcript"
+        chunks = await client.lrange(key, 0, window_size - 1)
+        return [
+            TranscriptChunk(**json.loads(chunk))
+            for chunk in reversed(chunks)
+        ]
+
+    # =========================================================================
+    # Agent Output Operations
+    # =========================================================================
+
+    async def apply_agent_output(
+        self, output: AgentOutput
+    ) -> InterviewState:
+        """Merge agent output into session state."""
+        client = self._get_client()
+        state_key = f"session:{output.session_id}:state"
+
+        now = _now()
+
+        if output.agent_name == "question_gen":
+            q = output.payload.get("next_question")
+            if q:
+                await client.hset(state_key, "suggested_next_question", q)
+
+        elif output.agent_name == "followup":
+            probe = output.payload.get("probe")
+            if probe:
+                probes_key = f"session:{output.session_id}:followup_probes"
+                await client.lpush(probes_key, probe)
+                await client.ltrim(probes_key, 0, 9)  # Keep last 10
+                await client.expire(probes_key, SESSION_TTL)
+
+        elif output.agent_name == "notes":
+            note = output.payload.get("note")
+            category = output.payload.get("category", "general")
+            if note:
+                notes_key = f"session:{output.session_id}:notes"
+                await client.lpush(notes_key, json.dumps({
+                    "category": category,
+                    "content": note,
+                    "created_at": now.isoformat(),
+                }))
+                await client.expire(notes_key, SESSION_TTL)
+
+        elif output.agent_name == "skill_scoring":
+            # Skill scores are stored in Postgres via repository
+            pass
+
+        elif output.agent_name == "timeline":
+            # Timeline events are stored in Postgres via repository
+            pass
+
+        # Update timestamp
+        await client.hset(state_key, "updated_at", now.isoformat())
+
+        return await self.require(output.session_id)
+
+    # =========================================================================
+    # Questions Operations
+    # =========================================================================
+
+    async def mark_question_asked(self, session_id: str, question: str) -> None:
+        """Record that a question was asked."""
+        client = self._get_client()
+        key = f"session:{session_id}:asked_questions"
+        await client.lpush(key, question)
+        await client.expire(key, SESSION_TTL)
+
+    async def get_asked_questions(self, session_id: str) -> list[str]:
+        """Get all asked questions."""
+        client = self._get_client()
+        key = f"session:{session_id}:asked_questions"
+        questions = await client.lrange(key, 0, -1)
+        return list(reversed(questions))
+
+    # =========================================================================
+    # Pub/Sub Operations
+    # =========================================================================
+
+    async def publish_update(
+        self, session_id: str, message: dict[str, Any]
+    ) -> None:
+        """Publish an update message for a session."""
+        client = self._get_client()
+        channel = f"session:{session_id}:updates"
+        await client.publish(channel, json.dumps(message, default=str))
+        logger.debug(f"Published update to {channel}")
+
+    async def subscribe_updates(
+        self, session_id: str
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Subscribe to updates for a session."""
+        client = self._get_client()
+        pubsub = client.pubsub()
+        channel = f"session:{session_id}:updates"
+
+        await pubsub.subscribe(channel)
+        logger.debug(f"Subscribed to {channel}")
+
+        try:
+            async for message in pubsub.listen():
+                if message["type"] == "message":
+                    yield json.loads(message["data"])
+        finally:
+            await pubsub.unsubscribe(channel)
+            await pubsub.close()
+
+    # =========================================================================
+    # Session Management
+    # =========================================================================
+
+    async def update_session_context(
+        self, session_id: str, context: InterviewContext
+    ) -> None:
+        """Update session context."""
+        client = self._get_client()
+        key = f"session:{session_id}:state"
+
+        await client.hset(key, mapping={
+            "job_description": context.job_description,
+            "resume_text": context.resume_text,
+            "mandatory_hr_questions": json.dumps(context.mandatory_hr_questions),
+            "company_guidelines": context.company_guidelines,
+            "updated_at": _now().isoformat(),
+        })
+
+    async def delete_session(self, session_id: str) -> None:
+        """Delete a session and all related data."""
+        client = self._get_client()
+        # Delete all keys for this session
+        keys = await client.keys(f"session:{session_id}:*")
+        if keys:
+            await client.delete(*keys)
+            logger.debug(f"Deleted session {session_id}")
+
+    async def list_sessions(self) -> list[str]:
+        """List all active sessions."""
+        client = self._get_client()
+        keys = await client.keys("session:*:state")
+        return [key.split(":")[1] for key in keys]
+
+
+# Legacy in-memory store for Phase 1 compatibility (used when Redis is not available)
+class InMemorySessionStore:
+    """Phase 1 in-memory session store for fallback."""
+
+    def __init__(self, persist_path: str | None = None) -> None:
+        self._sessions: dict[str, InterviewState] = {}
+        self._lock = threading.Lock()
+        self._persist_path = persist_path
+
+    def create_session(self, context: InterviewContext | None = None) -> InterviewState:
+        state = InterviewState(context=context or InterviewContext())
+        with self._lock:
+            self._sessions[state.session_id] = state
+        return state
+
+    def get(self, session_id: str) -> InterviewState | None:
+        return self._sessions.get(session_id)
+
+    def require(self, session_id: str) -> InterviewState:
+        state = self.get(session_id)
+        if state is None:
+            raise KeyError(f"Unknown session_id: {session_id}")
+        return state
+
+    def list_sessions(self) -> list[str]:
+        return list(self._sessions.keys())
+
+    def append_transcript(self, chunk: TranscriptChunk) -> InterviewState:
+        with self._lock:
+            state = self.require(chunk.session_id)
+            state.transcript.append(chunk)
+            state.transcript = state.transcript[-TRANSCRIPT_WINDOW:]
+            state.updated_at = _now()
+            self._maybe_persist(state)
+            return state
+
+    def apply_agent_output(self, output: AgentOutput) -> InterviewState:
+        with self._lock:
+            state = self.require(output.session_id)
+            state.agent_log.append(output)
+
+            if output.agent_name == "question_gen":
+                q = output.payload.get("next_question")
+                if q:
+                    state.suggested_next_question = q
+
+            elif output.agent_name == "followup":
+                probe = output.payload.get("probe")
+                if probe:
+                    state.followup_probes.append(probe)
+                    state.followup_probes = state.followup_probes[-10:]
+
+            elif output.agent_name == "notes":
+                note = output.payload.get("note")
+                if note:
+                    state.notes.append(
+                        {
+                            "category": output.payload.get("category", "general"),
+                            "content": note,
+                        }
+                    )
+
+            state.updated_at = _now()
+            self._maybe_persist(state)
+            return state
+
+    def mark_question_asked(self, session_id: str, question: str) -> None:
+        with self._lock:
+            state = self.require(session_id)
+            state.asked_questions.append(question)
+
+    def _maybe_persist(self, state: InterviewState) -> None:
+        if not self._persist_path:
+            return
+        import os
+        os.makedirs(self._persist_path, exist_ok=True)
+        path = os.path.join(self._persist_path, f"{state.session_id}.json")
+        with open(path, "w") as f:
+            f.write(state.model_dump_json(indent=2))
+
+
+# Global store instance - will be Redis in Phase 2, in-memory for fallback
+_store: RedisSessionStore | InMemorySessionStore | None = None
+
+
+async def get_store() -> RedisSessionStore:
+    """Get or create the Redis store."""
+    global _store
+    if _store is None:
+        _store = RedisSessionStore()
+        await _store.initialize()
+    return _store
+
+
+def get_memory_store(persist_path: str | None = None) -> InMemorySessionStore:
+    """Get or create the in-memory store (fallback)."""
+    global _store
+    if _store is None:
+        _store = InMemorySessionStore(persist_path=persist_path)
+    return _store
+
+
+# For Phase 1 compatibility
+store = InMemorySessionStore(persist_path=os.environ.get("PERSIST_DIR", "./data/sessions"))

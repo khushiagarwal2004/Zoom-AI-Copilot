@@ -1,0 +1,273 @@
+# Default values for ai-interview-copilot.
+# This is a YAML-formatted file.
+# Declare variables to be passed into your templates.
+
+# ===========================================================================
+# Global Settings
+# ===========================================================================
+global:
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: ""
+
+# ===========================================================================
+# API Service Configuration
+# ===========================================================================
+api:
+  replicaCount: 3
+  image:
+    repository: ai-interview-copilot/api
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  
+  service:
+    type: ClusterIP
+    port: 8000
+    annotations: {}
+  
+  ingress:
+    enabled: true
+    className: "nginx"
+    annotations:
+      cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    hosts:
+      - host: api.interview-copilot.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: api-tls
+        hosts:
+          - api.interview-copilot.example.com
+  
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+  
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  
+  env:
+    LLM_PROVIDER: "anthropic"
+    LOG_LEVEL: "INFO"
+    REDIS_URL: "redis://redis:6379"
+    DATABASE_URL: "postgresql://copilot:copilot_secret@postgres:5432/interview_copilot"
+
+# ===========================================================================
+# Agent Worker Configuration
+# ===========================================================================
+agentWorker:
+  replicaCount: 5
+  image:
+    repository: ai-interview-copilot/agent-worker
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+    requests:
+      cpu: 500m
+      memory: 1Gi
+  
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 60
+  
+  env:
+    KAFKA_BROKERS: "kafka:9092"
+    CONSUMER_GROUP: "agent-workers"
+    MAX_CONCURRENT_SESSIONS: "10"
+
+# ===========================================================================
+# STT Service Configuration
+# ===========================================================================
+sttService:
+  replicaCount: 2
+  image:
+    repository: ai-interview-copilot/stt-service
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  
+  service:
+    type: ClusterIP
+    port: 8001
+  
+  resources:
+    limits:
+      cpu: 2000m
+      memory: 1Gi
+    requests:
+      cpu: 500m
+      memory: 512Mi
+  
+  env:
+    DEEPGRAM_MODEL: "nova-2"
+    DEEPGRAM_LANGUAGE: "en-US"
+
+# ===========================================================================
+# Zoom Webhook Service
+# ===========================================================================
+zoomWebhook:
+  replicaCount: 2
+  image:
+    repository: ai-interview-copilot/zoom-webhook
+    pullPolicy: IfNotPresent
+    tag: "latest"
+  
+  service:
+    type: ClusterIP
+    port: 8002
+  
+  ingress:
+    enabled: true
+    className: "nginx"
+    hosts:
+      - host: zoom-webhook.interview-copilot.example.com
+        paths:
+          - path: /
+            pathType: Prefix
+  
+  resources:
+    limits:
+      cpu: 500m
+      memory: 256Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+
+# ===========================================================================
+# Redis Configuration
+# ===========================================================================
+redis:
+  enabled: true
+  auth:
+    enabled: false
+  master:
+    persistence:
+      enabled: true
+      size: 8Gi
+  replica:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: 8Gi
+
+# ===========================================================================
+# PostgreSQL Configuration
+# ===========================================================================
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: "admin_secret"
+    username: "copilot"
+    password: "copilot_secret"
+    database: "interview_copilot"
+  primary:
+    persistence:
+      enabled: true
+      size: 50Gi
+  readReplicas:
+    replicaCount: 2
+    persistence:
+      enabled: true
+      size: 50Gi
+
+# ===========================================================================
+# Kafka Configuration
+# ===========================================================================
+kafka:
+  enabled: true
+  replicaCount: 3
+  zookeeper:
+    replicaCount: 3
+  persistence:
+    enabled: true
+    size: 20Gi
+  topics:
+    - name: transcript-events
+      partitions: 10
+      replicationFactor: 3
+    - name: agent-outputs
+      partitions: 10
+      replicationFactor: 3
+    - name: session-events
+      partitions: 5
+      replicationFactor: 3
+
+# ===========================================================================
+# Observability Configuration
+# ===========================================================================
+observability:
+  # Prometheus
+  prometheus:
+    enabled: true
+    retention: "15d"
+    storage:
+      enabled: true
+      size: 50Gi
+  
+  # Grafana
+  grafana:
+    enabled: true
+    adminPassword: "admin123"
+    persistence:
+      enabled: true
+      size: 5Gi
+  
+  # Loki
+  loki:
+    enabled: true
+    persistence:
+      enabled: true
+      size: 30Gi
+
+# ===========================================================================
+# Security Configuration
+# ===========================================================================
+security:
+  # Network Policies
+  networkPolicies:
+    enabled: true
+  
+  # Pod Security Standards
+  podSecurityStandards:
+    enabled: true
+    enforce: "restricted"
+  
+  # RBAC
+  rbac:
+    enabled: true
+  
+  # Secrets Management
+  secrets:
+    # Use external secrets operator
+    externalSecrets:
+      enabled: false
+      secretStoreName: "aws-secretsmanager"
+
+# ===========================================================================
+# Service Account
+# ===========================================================================
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# ===========================================================================
+# Node Affinity and Tolerations
+# ===========================================================================
+nodeSelector: {}
+tolerations: []
+affinity: {}

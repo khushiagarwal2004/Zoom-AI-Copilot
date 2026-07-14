@@ -1,0 +1,199 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+env:
+  PYTHON_VERSION: '3.11'
+  HELM_VERSION: '3.14.0'
+
+jobs:
+  # =========================================================================
+  # Build and Push
+  # =========================================================================
+  build:
+    name: Build and Push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/api
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix=
+      
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ./ai-interview-copilot/backend
+          file: ./ai-interview-copilot/backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+
+  # =========================================================================
+  # Deploy to Staging
+  # =========================================================================
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.event.inputs.environment == 'staging'
+    environment:
+      name: staging
+      url: https://staging.interview-copilot.example.com
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig --name interview-copilot-staging
+      
+      - name: Deploy with Helm
+        run: |
+          helm upgrade --install interview-copilot ./ai-interview-copilot/charts \
+            --namespace staging \
+            --create-namespace \
+            --set api.image.tag=${{ needs.build.outputs.image_tag }} \
+            --set api.env.LLM_PROVIDER=anthropic \
+            --set api.env.LOG_LEVEL=DEBUG \
+            -f ./ai-interview-copilot/charts/values-staging.yaml
+      
+      - name: Wait for deployment
+        run: |
+          kubectl rollout status deployment/interview-copilot-api -n staging --timeout=300s
+      
+      - name: Run smoke tests
+        run: |
+          sleep 30
+          curl -f https://staging.interview-copilot.example.com/health || exit 1
+
+  # =========================================================================
+  # Deploy to Production (with approval)
+  # =========================================================================
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build, deploy-staging]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.environment == 'production'
+    environment:
+      name: production
+      url: https://api.interview-copilot.example.com
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig --name interview-copilot-production
+      
+      - name: Deploy with Helm (Canary)
+        run: |
+          helm upgrade --install interview-copilot-canary ./ai-interview-copilot/charts \
+            --namespace production \
+            --set api.image.tag=${{ needs.build.outputs.image_tag }} \
+            --set api.replicaCount=1 \
+            --set api.autoscaling.enabled=false \
+            -f ./ai-interview-copilot/charts/values-production.yaml
+      
+      - name: Wait for canary deployment
+        run: |
+          kubectl rollout status deployment/interview-copilot-api -n production --timeout=300s
+      
+      - name: Run canary tests
+        run: |
+          # Run integration tests against canary
+          sleep 30
+          curl -f https://canary.interview-copilot.example.com/health || exit 1
+      
+      - name: Full production rollout
+        run: |
+          helm upgrade --install interview-copilot ./ai-interview-copilot/charts \
+            --namespace production \
+            --set api.image.tag=${{ needs.build.outputs.image_tag }} \
+            -f ./ai-interview-copilot/charts/values-production.yaml
+      
+      - name: Wait for production deployment
+        run: |
+          kubectl rollout status deployment/interview-copilot-api -n production --timeout=300s
+      
+      - name: Verify production health
+        run: |
+          curl -f https://api.interview-copilot.example.com/health || exit 1
+      
+      - name: Create GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v1
+        with:
+          generate_release_notes: true
+          files: |
+            ai-interview-copilot/charts/*.tgz

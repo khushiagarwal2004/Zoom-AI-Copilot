@@ -1,0 +1,232 @@
+groups:
+  # ===========================================================================
+  # API Service Alerts
+  # ===========================================================================
+  - name: api
+    interval: 30s
+    rules:
+      - alert: APIHighLatency
+        expr: |
+          histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job="api"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High API latency detected"
+          description: "95th percentile latency is {{ $value | humanizeDuration }} for {{ $labels.instance }}"
+
+      - alert: APIErrorRate
+        expr: |
+          rate(http_requests_total{job="api", status=~"5.."}[5m]) / rate(http_requests_total{job="api"}[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High API error rate"
+          description: "Error rate is {{ $value | humanizePercentage }} for {{ $labels.instance }}"
+
+      - alert: APIDown
+        expr: up{job="api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API service is down"
+          description: "{{ $labels.instance }} has been down for more than 1 minute"
+
+      - alert: APIHighMemoryUsage
+        expr: |
+          (process_resident_memory_bytes{job="api"} / container_spec_memory_limit_bytes{job="api"}) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage"
+          description: "Memory usage is {{ $value | humanizePercentage }} for {{ $labels.instance }}"
+
+  # ===========================================================================
+  # Agent Alerts
+  # ===========================================================================
+  - name: agents
+    interval: 30s
+    rules:
+      - alert: AgentHighLatency
+        expr: |
+          histogram_quantile(0.95, rate(agent_processing_seconds_bucket[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High agent processing latency"
+          description: "Agent {{ $labels.agent_name }} has high latency: {{ $value | humanizeDuration }}"
+
+      - alert: AgentErrors
+        expr: |
+          rate(agent_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent errors detected"
+          description: "Agent {{ $labels.agent_name }} has error rate of {{ $value | humanize }} errors/s"
+
+      - alert: LLMCacheHitRateLow
+        expr: |
+          llm_cache_hit_ratio < 0.3
+        for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "Low LLM cache hit rate"
+          description: "LLM cache hit ratio is {{ $value | humanizePercentage }}"
+
+  # ===========================================================================
+  # Redis Alerts
+  # ===========================================================================
+  - name: redis
+    interval: 30s
+    rules:
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is down"
+          description: "Redis instance {{ $labels.instance }} is not responding"
+
+      - alert: RedisHighMemory
+        expr: |
+          redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory usage high"
+          description: "Redis memory usage is {{ $value | humanizePercentage }}"
+
+      - alert: RedisHighConnections
+        expr: |
+          redis_connected_clients / redis_config_maxclients > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis connection limit approaching"
+          description: "Redis is using {{ $value | humanizePercentage }} of max connections"
+
+  # ===========================================================================
+  # PostgreSQL Alerts
+  # ===========================================================================
+  - name: postgres
+    interval: 30s
+    rules:
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is down"
+          description: "PostgreSQL instance {{ $labels.instance }} is not responding"
+
+      - alert: PostgresHighConnections
+        expr: |
+          pg_stat_activity_count / pg_settings_max_connections > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connection limit approaching"
+          description: "PostgreSQL is using {{ $value | humanizePercentage }} of max connections"
+
+      - alert: PostgresReplicationLag
+        expr: |
+          pg_replication_lag_seconds > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL replication lag"
+          description: "Replication lag is {{ $value | humanizeDuration }}"
+
+      - alert: PostgresDeadlocks
+        expr: |
+          rate(pg_stat_database_deadlocks[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL deadlocks detected"
+          description: "Deadlock rate is {{ $value | humanize }} per second"
+
+  # ===========================================================================
+  # Kafka Alerts
+  # ===========================================================================
+  - name: kafka
+    interval: 30s
+    rules:
+      - alert: KafkaDown
+        expr: kafka_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kafka is down"
+          description: "Kafka broker {{ $labels.instance }} is not responding"
+
+      - alert: KafkaConsumerLag
+        expr: |
+          kafka_consumer_group_lag > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag is high"
+          description: "Consumer group {{ $labels.consumer_group }} has lag of {{ $value }}"
+
+      - alert: KafkaUnderReplicatedPartitions
+        expr: |
+          kafka_partition_under_replicated_partition > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka under-replicated partitions"
+          description: "{{ $value }} partitions are under-replicated"
+
+  # ===========================================================================
+  # Business Logic Alerts
+  # ===========================================================================
+  - name: business
+    interval: 1m
+    rules:
+      - alert: SessionCreationRateLow
+        expr: |
+          rate(sessions_created_total[5m]) < 0.01
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "Low session creation rate"
+          description: "No interviews have been started in the last 15 minutes"
+
+      - alert: STTErrorRate
+        expr: |
+          rate(stt_errors_total[5m]) / rate(stt_requests_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High STT error rate"
+          description: "STT error rate is {{ $value | humanizePercentage }}"
+
+      - alert: ZoomWebhookFailures
+        expr: |
+          rate(zoom_webhook_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Zoom webhook failures"
+          description: "Zoom webhook error rate is {{ $value | humanize }} errors/s"
