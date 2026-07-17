@@ -34,6 +34,13 @@ from agents.recommendation import run as recommendation_run
 import agents.question_gen
 import agents.followup
 import agents.notes
+import agents.reminder
+import agents.skill_scoring
+import agents.resume_verification
+import agents.knowledge_explainer
+import agents.timeline
+import agents.monitoring
+import agents.recommendation
 
 __all__ = [
     # Fast tier
@@ -52,4 +59,11 @@ __all__ = [
     "question_gen",
     "followup",
     "notes",
+    "reminder",
+    "skill_scoring",
+    "resume_verification",
+    "knowledge_explainer",
+    "timeline",
+    "monitoring",
+    "recommendation",
 ]

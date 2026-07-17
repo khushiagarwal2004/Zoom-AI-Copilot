@@ -239,16 +239,18 @@ class RedisSessionStore:
                     await client.expire(probes_key, SESSION_TTL)
 
         elif output.agent_name == "notes":
-            note = output.payload.get("note")
-            category = output.payload.get("category", "general")
-            if note:
-                notes_key = f"session:{output.session_id}:notes"
-                await client.lpush(notes_key, json.dumps({
-                    "category": category,
-                    "text": note,  # Frontend expects "text" key
-                    "created_at": now.isoformat(),
-                }))
-                await client.expire(notes_key, SESSION_TTL)
+            # Only add note if note_worthy is true
+            if output.payload.get("note_worthy") or output.payload.get("note"):
+                note = output.payload.get("note")
+                category = output.payload.get("category", "general")
+                if note:
+                    notes_key = f"session:{output.session_id}:notes"
+                    await client.lpush(notes_key, json.dumps({
+                        "category": category,
+                        "text": note,  # Frontend expects "text" key
+                        "created_at": now.isoformat(),
+                    }))
+                    await client.expire(notes_key, SESSION_TTL)
 
         elif output.agent_name == "skill_scoring":
             # Store skills assessment in Redis for quick access
@@ -433,14 +435,47 @@ class InMemorySessionStore:
                         state.followup_probes = state.followup_probes[-10:]
 
             elif output.agent_name == "notes":
-                note = output.payload.get("note")
-                if note:
-                    state.notes.append(
-                        {
-                            "category": output.payload.get("category", "general"),
-                            "text": note,  # Frontend expects "text" key
-                        }
-                    )
+                # Only add note if note_worthy is true
+                if output.payload.get("note_worthy") or output.payload.get("note"):
+                    note = output.payload.get("note")
+                    if note:
+                        state.notes.append(
+                            {
+                                "category": output.payload.get("category", "general"),
+                                "text": note,  # Frontend expects "text" key
+                            }
+                        )
+
+            elif output.agent_name == "skill_scoring":
+                # Store skills assessment in state
+                skills_data = output.payload.get("skills_assessed", [])
+                if skills_data:
+                    # Store in agent_log, already appended above
+                    pass
+
+            elif output.agent_name == "reminder":
+                # Reminders are logged in agent_log
+                pass
+
+            elif output.agent_name == "timeline":
+                # Timeline events are logged in agent_log
+                pass
+
+            elif output.agent_name == "recommendation":
+                # Recommendations are logged in agent_log
+                pass
+
+            elif output.agent_name == "monitoring":
+                # Monitoring alerts are logged in agent_log
+                pass
+
+            elif output.agent_name == "resume_verification":
+                # Resume verification results are logged in agent_log
+                pass
+
+            elif output.agent_name == "knowledge_explainer":
+                # Knowledge explanations are logged in agent_log
+                pass
 
             state.updated_at = _now()
             self._maybe_persist(state)

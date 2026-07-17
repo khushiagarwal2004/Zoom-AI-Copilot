@@ -283,7 +283,10 @@ async def ingest_transcript(
         state = await store.append_transcript(chunk)
         
         # Process agents directly - simpler and more reliable
-        from agents import question_gen, followup, notes, skill_scoring, reminder
+        from agents import (
+            question_gen, followup, notes, skill_scoring, reminder,
+            timeline, monitoring, recommendation, knowledge_explainer, resume_verification
+        )
         outputs = []
         
         # Question gen runs on every chunk
@@ -346,6 +349,42 @@ async def ingest_transcript(
                     )
             except Exception as notes_err:
                 logger.error(f"Notes error: {notes_err}")
+            
+            # Timeline agent - tracks notable moments
+            try:
+                timeline_output = timeline.run(state)
+                if timeline_output is not None:
+                    state = await store.apply_agent_output(timeline_output)
+                    outputs.append(timeline_output)
+                    logger.info(f"timeline produced: {timeline_output.payload}")
+                    await manager.broadcast(
+                        session_id,
+                        {
+                            "type": "agent_result",
+                            "agent": "timeline",
+                            "payload": timeline_output.payload,
+                        }
+                    )
+            except Exception as timeline_err:
+                logger.error(f"Timeline error: {timeline_err}")
+            
+            # Knowledge explainer - explains technical terms
+            try:
+                knowledge_output = knowledge_explainer.run(state)
+                if knowledge_output is not None:
+                    state = await store.apply_agent_output(knowledge_output)
+                    outputs.append(knowledge_output)
+                    logger.info(f"knowledge_explainer produced: {knowledge_output.payload}")
+                    await manager.broadcast(
+                        session_id,
+                        {
+                            "type": "agent_result",
+                            "agent": "knowledge_explainer",
+                            "payload": knowledge_output.payload,
+                        }
+                    )
+            except Exception as knowledge_err:
+                logger.error(f"Knowledge explainer error: {knowledge_err}")
         
         # Skill scoring - runs periodically based on candidate responses
         try:
@@ -384,6 +423,60 @@ async def ingest_transcript(
                 )
         except Exception as reminder_err:
             logger.error(f"Reminder error: {reminder_err}")
+        
+        # Resume verification - cross-references claims vs resume
+        try:
+            resume_output = resume_verification.run(state)
+            if resume_output is not None:
+                state = await store.apply_agent_output(resume_output)
+                outputs.append(resume_output)
+                logger.info(f"resume_verification produced: {resume_output.payload}")
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "agent_result",
+                        "agent": "resume_verification",
+                        "payload": resume_output.payload,
+                    }
+                )
+        except Exception as resume_err:
+            logger.error(f"Resume verification error: {resume_err}")
+        
+        # Monitoring - checks interview health
+        try:
+            monitoring_output = monitoring.run(state)
+            if monitoring_output is not None:
+                state = await store.apply_agent_output(monitoring_output)
+                outputs.append(monitoring_output)
+                logger.info(f"monitoring produced: {monitoring_output.payload}")
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "agent_result",
+                        "agent": "monitoring",
+                        "payload": monitoring_output.payload,
+                    }
+                )
+        except Exception as monitoring_err:
+            logger.error(f"Monitoring error: {monitoring_err}")
+        
+        # Recommendation - generates hiring recommendations
+        try:
+            recommendation_output = recommendation.run(state)
+            if recommendation_output is not None:
+                state = await store.apply_agent_output(recommendation_output)
+                outputs.append(recommendation_output)
+                logger.info(f"recommendation produced: {recommendation_output.payload}")
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "agent_result",
+                        "agent": "recommendation",
+                        "payload": recommendation_output.payload,
+                    }
+                )
+        except Exception as recommendation_err:
+            logger.error(f"Recommendation error: {recommendation_err}")
         
         # Broadcast state snapshot with updated data
         await manager.broadcast(
