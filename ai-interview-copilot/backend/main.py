@@ -282,87 +282,133 @@ async def ingest_transcript(
         # Append to transcript
         state = await store.append_transcript(chunk)
         
-        # Process through LangGraph
+        # Process agents directly - simpler and more reliable
+        from agents import question_gen, followup, notes, skill_scoring, reminder
+        outputs = []
+        
+        # Question gen runs on every chunk
         try:
-            from graph.orchestrator import get_graph
-            graph = get_graph()
-            state, outputs = await graph.process_chunk(session_id, chunk, state)
-            
-            # Apply outputs to state
-            for output in outputs:
-                state = await store.apply_agent_output(output)
-                
-                # Log to database
-                await db.log_agent_output(
-                    session_id=session_id,
-                    agent_name=output.agent_name,
-                    payload=output.payload,
-                    latency_ms=output.latency_ms,
-                    cached=output.payload.get("_cached", False),
-                )
-                
-                # Broadcast to WebSocket clients
+            logger.info(f"Running question_gen agent for session {session_id}")
+            qg_output = question_gen.run(state)
+            if qg_output:
+                state = await store.apply_agent_output(qg_output)
+                outputs.append(qg_output)
+                logger.info(f"question_gen produced: {qg_output.payload}")
+                # Broadcast immediately
                 await manager.broadcast(
                     session_id,
                     {
                         "type": "agent_result",
-                        "agent": output.agent_name,
-                        "payload": output.payload,
+                        "agent": "question_gen",
+                        "payload": qg_output.payload,
                     }
                 )
-            
-            # Broadcast state snapshot
-            await manager.broadcast(
-                session_id,
-                {"type": "state_snapshot", "state": state.model_dump()}
-            )
-            
-        except Exception as e:
-            logger.error(f"Graph processing error: {e}")
-            # Fall back to simple processing using the current Redis state
-            from agents import followup, notes, question_gen
-            outputs = []
-            
-            # Question gen runs on every chunk
+        except Exception as qg_err:
+            logger.error(f"Question gen error: {qg_err}")
+        
+        # Follow-up after candidate answer
+        if chunk.speaker == "candidate":
             try:
-                qg_output = question_gen.run(state)
-                state = await store.apply_agent_output(qg_output)
-                outputs.append(qg_output)
-            except Exception as qg_err:
-                logger.warning(f"Question gen fallback error: {qg_err}")
-            
-            # Follow-up after candidate answer
-            try:
+                logger.info(f"Running followup agent for session {session_id}")
                 fu_output = followup.run(state)
                 if fu_output is not None:
                     state = await store.apply_agent_output(fu_output)
                     outputs.append(fu_output)
+                    logger.info(f"followup produced: {fu_output.payload}")
+                    # Broadcast immediately
+                    await manager.broadcast(
+                        session_id,
+                        {
+                            "type": "agent_result",
+                            "agent": "followup",
+                            "payload": fu_output.payload,
+                        }
+                    )
             except Exception as fu_err:
-                logger.warning(f"Followup fallback error: {fu_err}")
+                logger.error(f"Followup error: {fu_err}")
             
             # Notes after candidate answer
             try:
+                logger.info(f"Running notes agent for session {session_id}")
                 notes_output = notes.run(state)
                 if notes_output is not None:
                     state = await store.apply_agent_output(notes_output)
                     outputs.append(notes_output)
+                    logger.info(f"notes produced: {notes_output.payload}")
+                    # Broadcast immediately
+                    await manager.broadcast(
+                        session_id,
+                        {
+                            "type": "agent_result",
+                            "agent": "notes",
+                            "payload": notes_output.payload,
+                        }
+                    )
             except Exception as notes_err:
-                logger.warning(f"Notes fallback error: {notes_err}")
+                logger.error(f"Notes error: {notes_err}")
         
-        # Persist transcript to database
-        await db.append_transcript(
-            session_id=session_id,
-            speaker=chunk.speaker,
-            text=chunk.text,
-            sequence_no=chunk.sequence_no,
+        # Skill scoring - runs periodically based on candidate responses
+        try:
+            skill_output = skill_scoring.run(state)
+            if skill_output is not None:
+                state = await store.apply_agent_output(skill_output)
+                outputs.append(skill_output)
+                logger.info(f"skill_scoring produced: {skill_output.payload}")
+                # Broadcast skills assessment
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "agent_result",
+                        "agent": "skill_scoring",
+                        "payload": skill_output.payload,
+                    }
+                )
+        except Exception as skill_err:
+            logger.error(f"Skill scoring error: {skill_err}")
+        
+        # Reminder agent - runs periodically to check for reminders
+        try:
+            reminder_output = reminder.run(state)
+            if reminder_output is not None:
+                state = await store.apply_agent_output(reminder_output)
+                outputs.append(reminder_output)
+                logger.info(f"reminder produced: {reminder_output.payload}")
+                # Broadcast reminders
+                await manager.broadcast(
+                    session_id,
+                    {
+                        "type": "agent_result",
+                        "agent": "reminder",
+                        "payload": reminder_output.payload,
+                    }
+                )
+        except Exception as reminder_err:
+            logger.error(f"Reminder error: {reminder_err}")
+        
+        # Broadcast state snapshot with updated data
+        await manager.broadcast(
+            session_id,
+            {"type": "state_snapshot", "state": state.model_dump()}
         )
         
+        # Persist transcript to database (non-blocking)
+        try:
+            await db.append_transcript(
+                session_id=session_id,
+                speaker=chunk.speaker,
+                text=chunk.text,
+                sequence_no=chunk.sequence_no,
+            )
+        except Exception as db_err:
+            logger.warning(f"Database persist failed (non-critical): {db_err}")
+        
+        logger.info(f"Processed transcript chunk for {session_id}, {len(outputs)} agent outputs")
         return state
         
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Failed to process transcript: {e}")
+        logger.error(f"Failed to process transcript: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
