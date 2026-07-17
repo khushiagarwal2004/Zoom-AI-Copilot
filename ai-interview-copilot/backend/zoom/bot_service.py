@@ -39,6 +39,8 @@ class BotSession:
     # Audio capture
     audio_stream: Optional[Any] = None
     deepgram_connection: Optional[Any] = None
+    transcript_segments: int = 0
+    audio_chunks_captured: int = 0
 
 
 @dataclass

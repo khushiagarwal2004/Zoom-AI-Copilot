@@ -20,7 +20,7 @@ from deepgram import (
     DeepgramClientOptions,
     LiveTranscriptionEvents,
     LiveOptions,
-    LiveTranscriptionResponse,
+    LiveResultResponse as LiveTranscriptionResponse,  # alias
     Speaker,
 )
 
@@ -54,9 +54,9 @@ class TranscriptSegment:
 class STTSession:
     """Manages a single STT session."""
     session_id: str
-    deepgram_connection = None
-    transcript_segments: list[TranscriptSegment] = []
-    speaker_mapping: dict[int, SpeakerType] = {}  # Maps Deepgram speaker ID to role
+    deepgram_connection: object = None
+    transcript_segments: list[TranscriptSegment] = field(default_factory=list)
+    speaker_mapping: dict[int, SpeakerType] = field(default_factory=dict)  # Maps Deepgram speaker ID to role
     sequence_counter: int = 0
     on_transcript: Callable[[TranscriptChunk], None] | None = None
     is_active: bool = False
