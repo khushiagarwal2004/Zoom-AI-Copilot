@@ -1,22 +1,16 @@
 """
 FastAPI app - Phase 2 entrypoint.
-
-Now with:
-  - Redis for hot session state (pub/sub for WebSocket fan-out)
-  - Postgres for durable storage
-  - LangGraph for agent orchestration
-  - Deepgram for real-time STT
-  - All 10 agents running in parallel where possible
-
-Run:
-    docker-compose up
-    # Or locally:
-    uvicorn main:app --reload
+...
 """
 
 from __future__ import annotations
 
 import asyncio
+import sys
+
+if sys.platform.startswith("win"):
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -101,7 +95,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 
 # =========================================================================
 # Connection Manager for WebSockets
@@ -726,6 +719,154 @@ async def start_zoom_rtms(
         
     except Exception as e:
         logger.error(f"Failed to start RTMS: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =========================================================================
+# Zoom Bot Endpoints
+# =========================================================================
+
+@app.post("/bot/join")
+async def bot_join_meeting(
+    meeting_id: str,
+    meeting_password: str | None = None,
+    display_name: str = "AI Interview Copilot",
+    context: InterviewContext | None = None,
+) -> dict:
+    """
+    Have the bot join a Zoom meeting.
+    
+    This creates a bot that joins the meeting via headless Chrome,
+    captures audio, and provides real-time AI suggestions.
+    
+    Args:
+        meeting_id: Zoom meeting ID (numeric or UUID)
+        meeting_password: Meeting password if required
+        display_name: Name shown for the bot in the meeting
+        context: Interview context (JD, resume, etc.)
+        
+    Returns:
+        Bot session info and interview session ID
+    """
+    try:
+        from zoom.bot_service import get_bot_service
+        
+        # Create an interview session for this meeting
+        store = await get_store()
+        interview_state = await store.create_session(context or InterviewContext())
+        
+        # Get bot service and set transcript callback
+        bot_service = get_bot_service()
+        
+        # Define callback to process transcripts from the bot
+        async def on_bot_transcript(session_id: str, chunk: TranscriptChunk):
+            if session_id:
+                chunk.session_id = session_id
+                # Process through agents
+                await ingest_transcript(session_id, chunk, BackgroundTasks())
+        
+        bot_service.set_transcript_callback(on_bot_transcript)
+        
+        # Have bot join the meeting
+        bot_session = await bot_service.join_meeting(
+            meeting_id=meeting_id,
+            meeting_password=meeting_password,
+            display_name=display_name,
+        )
+        
+        # Link bot session to interview session
+        bot_session.interview_session_id = interview_state.session_id
+        
+        logger.info(f"Bot joined meeting {meeting_id}, interview session: {interview_state.session_id}")
+        
+        return {
+            "status": "joined",
+            "bot_session_id": bot_session.session_id,
+            "interview_session_id": interview_state.session_id,
+            "meeting_id": meeting_id,
+            "message": f"Bot '{display_name}' has joined the meeting. Connect to WebSocket for real-time updates.",
+        }
+        
+    except Exception as e:
+        logger.error(f"Failed to join meeting: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/bot/leave/{bot_session_id}")
+async def bot_leave_meeting(bot_session_id: str) -> dict:
+    """
+    Have the bot leave a Zoom meeting.
+    
+    Args:
+        bot_session_id: The bot session ID returned from /bot/join
+        
+    Returns:
+        Statistics from the bot session
+    """
+    try:
+        from zoom.bot_service import get_bot_service
+        
+        bot_service = get_bot_service()
+        stats = await bot_service.leave_meeting(bot_session_id)
+        
+        return {"status": "left", **stats}
+        
+    except Exception as e:
+        logger.error(f"Failed to leave meeting: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/bot/status/{bot_session_id}")
+async def bot_status(bot_session_id: str) -> dict:
+    """
+    Get the status of a bot session.
+    
+    Args:
+        bot_session_id: The bot session ID
+        
+    Returns:
+        Current status of the bot
+    """
+    try:
+        from zoom.bot_service import get_bot_service
+        
+        bot_service = get_bot_service()
+        session = bot_service.get_session(bot_session_id)
+        
+        if session is None:
+            return {"status": "not_found", "session_id": bot_session_id}
+        
+        return {
+            "status": "active" if session.is_active else "inactive",
+            "session_id": session.session_id,
+            "meeting_id": session.meeting_id,
+            "interview_session_id": session.interview_session_id,
+            "audio_chunks_captured": session.audio_chunks_captured,
+            "transcript_segments": session.transcript_segments,
+            "started_at": session.started_at.isoformat(),
+        }
+        
+    except Exception as e:
+        logger.error(f"Failed to get bot status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/bot/sessions")
+async def list_bot_sessions() -> list[dict]:
+    """
+    List all active bot sessions.
+    
+    Returns:
+        List of active bot sessions
+    """
+    try:
+        from zoom.bot_service import get_bot_service
+        
+        bot_service = get_bot_service()
+        return await bot_service.list_sessions()
+        
+    except Exception as e:
+        logger.error(f"Failed to list bot sessions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
