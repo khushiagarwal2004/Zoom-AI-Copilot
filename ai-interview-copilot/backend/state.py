@@ -229,12 +229,14 @@ class RedisSessionStore:
                 await client.hset(state_key, "suggested_next_question", q)
 
         elif output.agent_name == "followup":
-            probe = output.payload.get("probe")
-            if probe:
-                probes_key = f"session:{output.session_id}:followup_probes"
-                await client.lpush(probes_key, probe)
-                await client.ltrim(probes_key, 0, 9)  # Keep last 10
-                await client.expire(probes_key, SESSION_TTL)
+            # Only add probe if probe_worthy is true
+            if output.payload.get("probe_worthy") or output.payload.get("probe"):
+                probe = output.payload.get("probe")
+                if probe:
+                    probes_key = f"session:{output.session_id}:followup_probes"
+                    await client.lpush(probes_key, probe)
+                    await client.ltrim(probes_key, 0, 9)  # Keep last 10
+                    await client.expire(probes_key, SESSION_TTL)
 
         elif output.agent_name == "notes":
             note = output.payload.get("note")
@@ -243,14 +245,38 @@ class RedisSessionStore:
                 notes_key = f"session:{output.session_id}:notes"
                 await client.lpush(notes_key, json.dumps({
                     "category": category,
-                    "content": note,
+                    "text": note,  # Frontend expects "text" key
                     "created_at": now.isoformat(),
                 }))
                 await client.expire(notes_key, SESSION_TTL)
 
         elif output.agent_name == "skill_scoring":
-            # Skill scores are stored in Postgres via repository
-            pass
+            # Store skills assessment in Redis for quick access
+            skills_key = f"session:{output.session_id}:skills"
+            skills_data = output.payload.get("skills_assessed", [])
+            if skills_data:
+                await client.delete(skills_key)  # Clear previous
+                for skill in skills_data:
+                    await client.rpush(skills_key, json.dumps(skill))
+                await client.expire(skills_key, SESSION_TTL)
+
+        elif output.agent_name == "reminder":
+            # Store reminders in Redis
+            reminders_data = output.payload.get("reminders", [])
+            mandatory_remaining = output.payload.get("mandatory_remaining", [])
+            if reminders_data or mandatory_remaining:
+                reminders_key = f"session:{output.session_id}:reminders"
+                await client.delete(reminders_key)  # Clear previous
+                for reminder in reminders_data:
+                    await client.rpush(reminders_key, json.dumps(reminder))
+                for q in mandatory_remaining:
+                    await client.rpush(reminders_key, json.dumps({
+                        "type": "mandatory_question",
+                        "priority": "high",
+                        "message": q,
+                        "suggested_action": f"Ask: {q}"
+                    }))
+                await client.expire(reminders_key, SESSION_TTL)
 
         elif output.agent_name == "timeline":
             # Timeline events are stored in Postgres via repository
@@ -348,43 +374,49 @@ class RedisSessionStore:
 
 # Legacy in-memory store for Phase 1 compatibility (used when Redis is not available)
 class InMemorySessionStore:
-    """Phase 1 in-memory session store for fallback."""
+    """Phase 1 in-memory session store for fallback.
+    
+    All methods are async to match the RedisSessionStore interface.
+    """
 
     def __init__(self, persist_path: str | None = None) -> None:
         self._sessions: dict[str, InterviewState] = {}
         self._lock = threading.Lock()
         self._persist_path = persist_path
 
-    def create_session(self, context: InterviewContext | None = None) -> InterviewState:
+    async def create_session(self, context: InterviewContext | None = None) -> InterviewState:
         state = InterviewState(context=context or InterviewContext())
         with self._lock:
             self._sessions[state.session_id] = state
         return state
 
-    def get(self, session_id: str) -> InterviewState | None:
+    async def get(self, session_id: str) -> InterviewState | None:
         return self._sessions.get(session_id)
 
-    def require(self, session_id: str) -> InterviewState:
-        state = self.get(session_id)
+    async def require(self, session_id: str) -> InterviewState:
+        state = await self.get(session_id)
         if state is None:
             raise KeyError(f"Unknown session_id: {session_id}")
         return state
 
-    def list_sessions(self) -> list[str]:
+    async def exists(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
+    async def list_sessions(self) -> list[str]:
         return list(self._sessions.keys())
 
-    def append_transcript(self, chunk: TranscriptChunk) -> InterviewState:
+    async def append_transcript(self, chunk: TranscriptChunk) -> InterviewState:
+        state = await self.require(chunk.session_id)
         with self._lock:
-            state = self.require(chunk.session_id)
             state.transcript.append(chunk)
             state.transcript = state.transcript[-TRANSCRIPT_WINDOW:]
             state.updated_at = _now()
             self._maybe_persist(state)
-            return state
+        return state
 
-    def apply_agent_output(self, output: AgentOutput) -> InterviewState:
+    async def apply_agent_output(self, output: AgentOutput) -> InterviewState:
+        state = await self.require(output.session_id)
         with self._lock:
-            state = self.require(output.session_id)
             state.agent_log.append(output)
 
             if output.agent_name == "question_gen":
@@ -393,10 +425,12 @@ class InMemorySessionStore:
                     state.suggested_next_question = q
 
             elif output.agent_name == "followup":
-                probe = output.payload.get("probe")
-                if probe:
-                    state.followup_probes.append(probe)
-                    state.followup_probes = state.followup_probes[-10:]
+                # Only add probe if probe_worthy is true
+                if output.payload.get("probe_worthy") or output.payload.get("probe"):
+                    probe = output.payload.get("probe")
+                    if probe:
+                        state.followup_probes.append(probe)
+                        state.followup_probes = state.followup_probes[-10:]
 
             elif output.agent_name == "notes":
                 note = output.payload.get("note")
@@ -404,18 +438,26 @@ class InMemorySessionStore:
                     state.notes.append(
                         {
                             "category": output.payload.get("category", "general"),
-                            "content": note,
+                            "text": note,  # Frontend expects "text" key
                         }
                     )
 
             state.updated_at = _now()
             self._maybe_persist(state)
-            return state
+        return state
 
-    def mark_question_asked(self, session_id: str, question: str) -> None:
+    async def mark_question_asked(self, session_id: str, question: str) -> None:
+        state = await self.require(session_id)
         with self._lock:
-            state = self.require(session_id)
             state.asked_questions.append(question)
+
+    async def get_asked_questions(self, session_id: str) -> list[str]:
+        return self._sessions.get(session_id, InterviewState()).asked_questions
+
+    async def delete_session(self, session_id: str) -> None:
+        with self._lock:
+            if session_id in self._sessions:
+                del self._sessions[session_id]
 
     def _maybe_persist(self, state: InterviewState) -> None:
         if not self._persist_path:
@@ -431,12 +473,26 @@ class InMemorySessionStore:
 _store: RedisSessionStore | InMemorySessionStore | None = None
 
 
-async def get_store() -> RedisSessionStore:
-    """Get or create the Redis store."""
+async def get_store() -> RedisSessionStore | InMemorySessionStore:
+    """Get or create the session store.
+    
+    Tries Redis first, falls back to in-memory store if Redis is unavailable.
+    """
     global _store
     if _store is None:
-        _store = RedisSessionStore()
-        await _store.initialize()
+        # Try Redis first
+        try:
+            redis_store = RedisSessionStore()
+            await redis_store.initialize()
+            # Test the connection
+            client = redis_store._get_client()
+            await client.ping()
+            _store = redis_store
+            logger.info("Using Redis session store")
+        except Exception as e:
+            # Fall back to in-memory store
+            logger.warning(f"Redis unavailable, using in-memory store: {e}")
+            _store = InMemorySessionStore(persist_path=os.environ.get("PERSIST_DIR", "./data/sessions"))
     return _store
 
 
