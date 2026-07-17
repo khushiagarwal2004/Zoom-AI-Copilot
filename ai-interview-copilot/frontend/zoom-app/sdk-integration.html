@@ -245,16 +245,37 @@
                     <input type="password" class="config-input" id="deepgramKey" placeholder="Your Deepgram API Key">
                 </div>
                 <div>
-                    <label class="config-label">Meeting Context</label>
-                    <select class="config-input" id="meetingRole">
-                        <option value="recruiter">I am the Recruiter</option>
-                        <option value="observer">I am an Observer</option>
+                    <label class="config-label">Interview Mode</label>
+                    <select class="config-input" id="interviewMode">
+                        <option value="microphone">🎤 Use Microphone</option>
+                        <option value="bot">🤖 Invite Zoom Bot</option>
                     </select>
                 </div>
             </div>
+            
+            <!-- Zoom Bot Settings (shown when bot mode is selected) -->
+            <div id="botSettings" style="display: none; margin-top: 15px; padding: 15px; background: #0f3460; border-radius: 8px;">
+                <h4 style="color: #2d8cff; margin-bottom: 10px;">🤖 Zoom Bot Settings</h4>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                    <div>
+                        <label class="config-label">Zoom Meeting ID</label>
+                        <input type="text" class="config-input" id="zoomMeetingId" placeholder="123 456 7890">
+                    </div>
+                    <div>
+                        <label class="config-label">Meeting Password (optional)</label>
+                        <input type="password" class="config-input" id="zoomMeetingPassword" placeholder="Meeting password">
+                    </div>
+                </div>
+                <div style="margin-top: 10px;">
+                    <label class="config-label">Bot Display Name</label>
+                    <input type="text" class="config-input" id="botDisplayName" value="AI Interview Copilot" style="width: 50%;">
+                </div>
+            </div>
+            
             <div style="margin-top: 15px;">
                 <button class="btn success" id="connectBtn" onclick="initializeApp()">Connect to Meeting</button>
                 <button class="btn danger" id="disconnectBtn" onclick="disconnectAll()" disabled>Disconnect</button>
+                <button class="btn" id="leaveBotBtn" onclick="leaveBotMeeting()" style="display: none;">🤖 Remove Bot from Meeting</button>
             </div>
         </div>
         
@@ -287,12 +308,15 @@
                         </div>
                     </div>
                     <div class="speaker-controls">
-                        <button class="speaker-btn recruiter active" id="btnRecruiter" onclick="setSpeaker('recruiter')">
-                            🎤 Recruiter Speaking
+                        <button class="speaker-btn recruiter" id="btnRecruiter" onclick="setSpeaker('recruiter')">
+                            🎤 I'm Recruiter
                         </button>
                         <button class="speaker-btn candidate" id="btnCandidate" onclick="setSpeaker('candidate')">
                             👤 Candidate Speaking
                         </button>
+                        <span style="margin-left: 10px; opacity: 0.7; font-size: 12px;">
+                            Press R/C to switch speaker
+                        </span>
                     </div>
                 </div>
             </div>
@@ -347,7 +371,10 @@
             backendSocket: null,
             mediaStream: null,
             audioContext: null,
-            transcriptSequence: 0
+            transcriptSequence: 0,
+            // Auto speaker detection
+            knownSpeakers: {},  // Maps Deepgram speaker ID to role
+            firstSpeakerAssigned: false
         };
         
         // =========================================================================
@@ -385,18 +412,18 @@
                 if (typeof zoomSdk === 'undefined') {
                     log('Not running inside Zoom client, using browser mode', 'info');
                     updateStatus('zoom', 'Browser Mode', 'active');
-                    return true;
+                    return 'browser';
                 }
                 
-                // Configure Zoom SDK
+                // Configure Zoom SDK with browser audio capability
                 const config = {
                     popoutSize: { width: 400, height: 600 },
                     capabilities: [
-                        'browserAudio',
-                        'meetingContext',
-                        'getUserContext',
-                        'sendAppInvitationToAllParticipants',
-                        'getMeetingParticipants'
+                        'browserAudio',           // Capture audio from meeting
+                        'meetingContext',         // Get meeting info
+                        'getUserContext',         // Get user info
+                        'getMeetingParticipants', // Get participant list
+                        'connectAudio'            // Connect to meeting audio
                     ]
                 };
                 
@@ -404,15 +431,34 @@
                 log('Zoom SDK configured: ' + JSON.stringify(result), 'success');
                 
                 // Get meeting context
-                const meetingContext = await zoomSdk.getMeetingContext();
-                state.zoomContext = meetingContext;
-                log('Meeting context: ' + JSON.stringify(meetingContext), 'info');
+                try {
+                    const meetingContext = await zoomSdk.getMeetingContext();
+                    state.zoomContext = meetingContext;
+                    log('Meeting context: ' + JSON.stringify(meetingContext), 'info');
+                } catch (e) {
+                    log('Could not get meeting context: ' + e.message, 'info');
+                }
                 
                 // Get user context
-                const userContext = await zoomSdk.getUserContext();
-                log('User context: ' + JSON.stringify(userContext), 'info');
+                try {
+                    const userContext = await zoomSdk.getUserContext();
+                    log('User context: ' + JSON.stringify(userContext), 'info');
+                } catch (e) {
+                    log('Could not get user context: ' + e.message, 'info');
+                }
                 
-                // Listen for events
+                // Get meeting participants to help identify recruiter vs candidate
+                try {
+                    const participants = await zoomSdk.getMeetingParticipants();
+                    log('Meeting participants: ' + JSON.stringify(participants), 'info');
+                    if (participants && participants.participants) {
+                        state.meetingParticipants = participants.participants;
+                    }
+                } catch (e) {
+                    log('Could not get participants: ' + e.message, 'info');
+                }
+                
+                // Listen for meeting events
                 zoomSdk.onMeetingJoin((event) => {
                     log('Meeting joined: ' + JSON.stringify(event), 'success');
                 });
@@ -422,12 +468,49 @@
                     disconnectAll();
                 });
                 
+                // Listen for participant changes
+                zoomSdk.onParticipantChange((event) => {
+                    log('Participant change: ' + JSON.stringify(event), 'info');
+                });
+                
                 updateStatus('zoom', 'Connected', 'active');
-                return true;
+                return 'zoom';
                 
             } catch (error) {
                 log('Zoom SDK error: ' + error.message, 'error');
                 updateStatus('zoom', 'Error: ' + error.message, 'error');
+                return false;
+            }
+        }
+        
+        // =========================================================================
+        // Zoom Browser Audio Capture
+        // =========================================================================
+        async function startZoomBrowserAudio() {
+            log('Starting Zoom browser audio capture...', 'info');
+            
+            try {
+                // Check if Zoom SDK browser audio is available
+                if (typeof zoomSdk !== 'undefined' && zoomSdk.startBrowserAudio) {
+                    // Use Zoom SDK's browser audio capture
+                    const audioResult = await zoomSdk.startBrowserAudio({
+                        channel: 'mixed',  // Mixed audio from all participants
+                    });
+                    
+                    log('Zoom browser audio started: ' + JSON.stringify(audioResult), 'success');
+                    
+                    // Get the audio stream
+                    if (audioResult && audioResult.audioContext) {
+                        state.audioContext = audioResult.audioContext;
+                    }
+                    
+                    return true;
+                } else {
+                    log('Zoom browser audio not available, falling back to microphone', 'info');
+                    return false;
+                }
+            } catch (error) {
+                log('Zoom browser audio error: ' + error.message, 'info');
                 return false;
             }
         }
@@ -499,13 +582,34 @@
                     const isFinal = data.is_final;
                     
                     if (transcript && isFinal) {
-                        // Get speaker from Deepgram diarization
-                        let speaker = state.currentSpeaker;
+                        // Get speaker ID from Deepgram diarization
+                        let deepgramSpeakerId = 0;
                         if (alternatives[0].words && alternatives[0].words.length > 0) {
-                            const speakerId = alternatives[0].words[0].speaker;
-                            // Map speaker ID to role (you can customize this)
-                            speaker = state.currentSpeaker;
+                            deepgramSpeakerId = alternatives[0].words[0].speaker;
                         }
+                        
+                        // Auto speaker detection logic:
+                        // - First speaker detected = Recruiter (you, the interviewer)
+                        // - Second speaker detected = Candidate
+                        let speaker;
+                        if (!state.firstSpeakerAssigned) {
+                            // First person to speak is the recruiter (you)
+                            state.knownSpeakers[deepgramSpeakerId] = 'recruiter';
+                            state.firstSpeakerAssigned = true;
+                            speaker = 'recruiter';
+                            log(`Auto-detected first speaker (ID ${deepgramSpeakerId}) as RECRUITER`, 'info');
+                        } else if (deepgramSpeakerId in state.knownSpeakers) {
+                            // Known speaker
+                            speaker = state.knownSpeakers[deepgramSpeakerId];
+                        } else {
+                            // New speaker - must be candidate
+                            state.knownSpeakers[deepgramSpeakerId] = 'candidate';
+                            speaker = 'candidate';
+                            log(`Auto-detected new speaker (ID ${deepgramSpeakerId}) as CANDIDATE`, 'info');
+                        }
+                        
+                        // Update UI to show current detected speaker
+                        setSpeaker(speaker);
                         
                         log(`Transcript (${speaker}): ${transcript}`, 'success');
                         sendTranscriptToBackend(transcript, speaker);
@@ -686,7 +790,56 @@
             }
             
             if (data.type === 'agent_result') {
-                log(`Agent ${data.agent}: ${JSON.stringify(data.payload).substring(0, 50)}...`, 'info');
+                const agent = data.agent;
+                const payload = data.payload;
+                
+                log(`Agent ${agent}: ${JSON.stringify(payload).substring(0, 50)}...`, 'info');
+                
+                // Handle skill_scoring results
+                if (agent === 'skill_scoring' && payload.skills_assessed) {
+                    const skillsHtml = payload.skills_assessed.map(skill => {
+                        const scorePercent = Math.round((skill.score || 0) * 100);
+                        const scoreColor = scorePercent >= 70 ? '#00ff88' : scorePercent >= 40 ? '#ffd700' : '#ff4444';
+                        return `<div class="note-item competency">
+                            <div class="note-type">${skill.skill_name} - ${scorePercent}%</div>
+                            <div style="background: #333; border-radius: 4px; height: 6px; margin: 4px 0;">
+                                <div style="background: ${scoreColor}; width: ${scorePercent}%; height: 100%; border-radius: 4px;"></div>
+                            </div>
+                            <div style="font-size: 11px; opacity: 0.8;">${skill.evidence || 'No evidence yet'}</div>
+                        </div>`;
+                    }).join('');
+                    
+                    if (payload.top_strength) {
+                        document.getElementById('skills').innerHTML = 
+                            `<div class="note-item strength"><div class="note-type">Top Strength</div>${payload.top_strength}</div>` +
+                            skillsHtml;
+                    } else {
+                        document.getElementById('skills').innerHTML = skillsHtml;
+                    }
+                }
+                
+                // Handle reminder results
+                if (agent === 'reminder' && payload.reminders) {
+                    const remindersHtml = payload.reminders.map(r => {
+                        const priorityClass = r.priority === 'high' ? 'concern' : r.priority === 'medium' ? '' : 'strength';
+                        return `<div class="note-item ${priorityClass}">
+                            <div class="note-type">${r.type || 'Reminder'} (${r.priority || 'normal'})</div>
+                            <div>${r.message}</div>
+                            ${r.suggested_action ? `<div style="font-size: 11px; opacity: 0.7; margin-top: 4px;">→ ${r.suggested_action}</div>` : ''}
+                        </div>`;
+                    }).join('');
+                    
+                    if (payload.mandatory_remaining && payload.mandatory_remaining.length > 0) {
+                        const mandatoryHtml = payload.mandatory_remaining.map(q => 
+                            `<div class="note-item concern"><div class="note-type">Mandatory Question Pending</div>${q}</div>`
+                        ).join('');
+                        document.getElementById('reminders').innerHTML = mandatoryHtml + remindersHtml;
+                    } else if (payload.reminders.length > 0) {
+                        document.getElementById('reminders').innerHTML = remindersHtml;
+                    } else {
+                        document.getElementById('reminders').innerHTML = '<div class="note-item strength">All mandatory questions covered!</div>';
+                    }
+                }
             }
         }
         
@@ -695,16 +848,25 @@
             
             const backendUrl = document.getElementById('backendUrl').value;
             
+            // Ensure speaker is valid
+            const validSpeaker = (speaker === 'recruiter' || speaker === 'candidate') ? speaker : 'recruiter';
+            
             try {
-                await fetch(`${backendUrl}/sessions/${state.sessionId}/transcript`, {
+                const response = await fetch(`${backendUrl}/sessions/${state.sessionId}/transcript`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        speaker: speaker,
+                        session_id: state.sessionId,
+                        speaker: validSpeaker,
                         text: text,
                         sequence_no: state.transcriptSequence++
                     })
                 });
+                
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    log('Transcript error: ' + errorText, 'error');
+                }
             } catch (error) {
                 log('Failed to send transcript: ' + error.message, 'error');
             }
@@ -723,15 +885,226 @@
         }
         
         // =========================================================================
+        // Test Mode - Simulate Speech
+        // =========================================================================
+        // Context-aware dialogues for Software Engineer position
+        const SAMPLE_DIALOGUES = {
+            recruiter: [
+                // Opening questions
+                "Thank you for joining today. Can you start by telling me about your background and experience?",
+                "I see you have experience with Python. Can you describe a complex project you built using Python?",
+                "Looking at your resume, you mentioned working with microservices. Can you walk me through that architecture?",
+                
+                // Technical depth questions
+                "How do you approach system design for a high-traffic application?",
+                "Can you explain your experience with database design? SQL vs NoSQL?",
+                "What's your approach to writing clean, maintainable code?",
+                "How do you handle error handling and logging in production systems?",
+                
+                // Behavioral questions
+                "Tell me about a time when you had to make a critical technical decision under pressure.",
+                "How do you stay updated with new technologies and best practices?",
+                "Describe a situation where you had to refactor legacy code. What was your approach?",
+                
+                // Mandatory HR questions
+                "Are you legally authorized to work in this country?",
+                "What are your salary expectations for this role?",
+                
+                // Closing
+                "Do you have any questions about the role or our team?"
+            ],
+            candidate: [
+                // Background responses
+                "Thank you for having me. I have 6 years of experience in software development, primarily focused on backend systems using Python and Go. I've worked on everything from small startups to large-scale distributed systems at my previous company.",
+                "Absolutely. At my last job, I built a real-time data processing pipeline using Python, Apache Kafka, and PostgreSQL. It handled about 50,000 events per second and powered our analytics dashboard.",
+                "Sure! We migrated from a monolithic architecture to microservices. I designed the service boundaries, implemented the API gateway, and set up service discovery using Kubernetes. It improved our deployment frequency by 3x.",
+                
+                // Technical responses
+                "For high-traffic systems, I focus on horizontal scaling, caching strategies with Redis, and database read replicas. I also implement circuit breakers and rate limiting to prevent cascading failures.",
+                "I've used both extensively. For transactional data with complex relationships, I prefer PostgreSQL. For flexible schemas or document-based data, I use MongoDB. It really depends on the use case.",
+                "I follow SOLID principles and write comprehensive unit tests. I also use type hints in Python and tools like mypy. Code reviews are essential - I always get peer feedback before merging.",
+                "I implement structured logging with correlation IDs for tracing. For critical systems, I use tools like Sentry for error tracking and Prometheus with Grafana for monitoring.",
+                
+                // Behavioral responses
+                "During a major outage, I had to decide whether to rollback or hotfix. I analyzed the impact, consulted the team quickly, and chose to hotfix since the rollback would take longer. The fix was deployed in 15 minutes.",
+                "I follow tech blogs, participate in open source, and attend conferences when possible. I'm also part of several developer communities where we discuss emerging patterns and technologies.",
+                "We had a 10-year-old codebase with no tests. I started by adding tests for critical paths, then gradually refactored while ensuring existing functionality remained intact. It took 4 months but reduced bugs by 40%.",
+                
+                // HR responses
+                "Yes, I'm a citizen and authorized to work without any sponsorship requirements.",
+                "Based on my research and experience, I'm looking for something in the range of $140,000 to $160,000, though I'm flexible depending on the total compensation package and growth opportunities.",
+                
+                // Closing
+                "Yes! Can you tell me more about the team dynamics and what a typical sprint looks like? I'm also curious about opportunities for professional development."
+            ]
+        };
+        
+        // Track dialogue state for coherent conversation flow
+        let dialogueIndex = { recruiter: 0, candidate: 0 };
+        
+        function simulateSpeech(speaker) {
+            if (!state.sessionId) {
+                log('Please connect first!', 'error');
+                return;
+            }
+            
+            // Get random sample text
+            const samples = SAMPLE_DIALOGUES[speaker];
+            const text = samples[Math.floor(Math.random() * samples.length)];
+            
+            log(`🎙️ Simulating ${speaker}: "${text.substring(0, 40)}..."`, 'info');
+            sendTranscriptToBackend(text, speaker);
+            
+            // Update button states
+            document.getElementById('btnRecruiter').classList.toggle('active', speaker === 'recruiter');
+            document.getElementById('btnCandidate').classList.toggle('active', speaker === 'candidate');
+        }
+        
+        // =========================================================================
+        // Zoom Bot Integration
+        // =========================================================================
+        let botState = {
+            botSessionId: null,
+            interviewSessionId: null,
+        };
+        
+        // Show/hide bot settings based on mode
+        document.getElementById('interviewMode').addEventListener('change', (e) => {
+            const botSettings = document.getElementById('botSettings');
+            if (e.target.value === 'bot') {
+                botSettings.style.display = 'block';
+            } else {
+                botSettings.style.display = 'none';
+            }
+        });
+        
+        async function inviteBotToMeeting() {
+            const backendUrl = document.getElementById('backendUrl').value;
+            const meetingId = document.getElementById('zoomMeetingId').value.replace(/\s/g, '');
+            const meetingPassword = document.getElementById('zoomMeetingPassword').value;
+            const displayName = document.getElementById('botDisplayName').value || 'AI Interview Copilot';
+            
+            if (!meetingId) {
+                log('Please enter a Zoom Meeting ID', 'error');
+                return false;
+            }
+            
+            log(`Inviting bot to meeting ${meetingId}...`, 'info');
+            updateStatus('backend', 'Inviting bot...', 'pending');
+            
+            try {
+                const response = await fetch(`${backendUrl}/bot/join?${new URLSearchParams({
+                    meeting_id: meetingId,
+                    display_name: displayName,
+                    ...(meetingPassword && { meeting_password: meetingPassword })
+                })}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        job_description: 'Software Engineer position requiring strong coding and system design skills.',
+                        resume_text: 'Candidate background will be assessed during interview.',
+                        mandatory_hr_questions: [
+                            'Are you legally authorized to work in this country?',
+                            'What are your salary expectations?'
+                        ],
+                        company_guidelines: 'Be respectful and thorough. Allow 45-60 minutes.'
+                    })
+                });
+                
+                if (!response.ok) {
+                    const error = await response.text();
+                    throw new Error(error);
+                }
+                
+                const data = await response.json();
+                
+                botState.botSessionId = data.bot_session_id;
+                botState.interviewSessionId = data.interview_session_id;
+                state.sessionId = data.interview_session_id;
+                
+                log(`Bot joined successfully! Interview session: ${data.interview_session_id}`, 'success');
+                document.getElementById('sessionInfo').textContent = 'Session: ' + data.interview_session_id.substring(0, 8) + '...';
+                
+                // Connect WebSocket for real-time updates
+                connectBackendWebSocket();
+                
+                // Show the leave bot button
+                document.getElementById('leaveBotBtn').style.display = 'inline-block';
+                
+                updateStatus('backend', 'Bot Active', 'active');
+                updateStatus('deepgram', 'Bot Transcribing', 'active');
+                
+                return true;
+                
+            } catch (error) {
+                log('Failed to invite bot: ' + error.message, 'error');
+                updateStatus('backend', 'Failed', 'error');
+                return false;
+            }
+        }
+        
+        async function leaveBotMeeting() {
+            if (!botState.botSessionId) {
+                log('No active bot session', 'error');
+                return;
+            }
+            
+            const backendUrl = document.getElementById('backendUrl').value;
+            
+            log('Removing bot from meeting...', 'info');
+            
+            try {
+                const response = await fetch(`${backendUrl}/bot/leave/${botState.botSessionId}`, {
+                    method: 'POST'
+                });
+                
+                if (!response.ok) {
+                    throw new Error('Failed to remove bot');
+                }
+                
+                const data = await response.json();
+                log(`Bot left meeting. Captured ${data.audio_chunks_captured || 0} audio chunks, ${data.transcript_segments || 0} transcript segments`, 'success');
+                
+                botState.botSessionId = null;
+                botState.interviewSessionId = null;
+                
+                document.getElementById('leaveBotBtn').style.display = 'none';
+                document.getElementById('connectBtn').disabled = false;
+                document.getElementById('disconnectBtn').disabled = true;
+                
+                updateStatus('deepgram', 'Disconnected', '');
+                updateStatus('backend', 'Disconnected', '');
+                
+            } catch (error) {
+                log('Error removing bot: ' + error.message, 'error');
+            }
+        }
+        
+        // =========================================================================
         // Main Controls
         // =========================================================================
         async function initializeApp() {
             log('Starting initialization...', 'info');
             
+            const interviewMode = document.getElementById('interviewMode').value;
             document.getElementById('connectBtn').disabled = true;
             
+            // Bot mode - invite bot to meeting
+            if (interviewMode === 'bot') {
+                const success = await inviteBotToMeeting();
+                if (success) {
+                    state.isInitialized = true;
+                    document.getElementById('disconnectBtn').disabled = false;
+                    log('🎉 Bot is now transcribing the meeting!', 'success');
+                } else {
+                    document.getElementById('connectBtn').disabled = false;
+                }
+                return;
+            }
+            
+            // Microphone mode
             // 1. Initialize Zoom SDK
-            await initializeZoomSDK();
+            const mode = await initializeZoomSDK();
             
             // 2. Create backend session
             if (!await createSession()) {
@@ -746,9 +1119,18 @@
             }
             
             // 4. Start audio capture
-            if (!await startAudioCapture()) {
-                document.getElementById('connectBtn').disabled = false;
-                return;
+            // Try Zoom browser audio first if in Zoom, otherwise use microphone
+            let audioStarted = false;
+            if (mode === 'zoom') {
+                audioStarted = await startZoomBrowserAudio();
+            }
+            
+            if (!audioStarted) {
+                // Fall back to microphone capture
+                if (!await startAudioCapture()) {
+                    document.getElementById('connectBtn').disabled = false;
+                    return;
+                }
             }
             
             state.isInitialized = true;

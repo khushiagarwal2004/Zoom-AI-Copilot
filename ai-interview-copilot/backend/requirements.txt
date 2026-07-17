@@ -49,3 +49,6 @@ opentelemetry-sdk==1.27.0
 
 # Caching
 cachetools==5.5.0
+
+# Playwright for Zoom bot (headless browser)
+playwright>=1.48.0
