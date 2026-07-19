@@ -268,7 +268,7 @@
                 </div>
                 <div style="margin-top: 10px;">
                     <label class="config-label">Bot Display Name</label>
-                    <input type="text" class="config-input" id="botDisplayName" value="AI Interview Copilot" style="width: 50%;">
+                    <input type="text" class="config-input" id="botDisplayName" value="Eazy Recruit Bot" style="width: 50%;">
                 </div>
             </div>
             
@@ -751,6 +751,10 @@
         }
         
         function handleBackendMessage(data) {
+            if (data.type === 'transcript' && data.chunk) {
+                appendTranscriptChunk(data.chunk);
+            }
+
             if (data.type === 'state_snapshot') {
                 const s = data.state;
                 
@@ -789,8 +793,9 @@
                 }
             }
             
-            if (data.type === 'agent_result') {
-                const agent = data.agent;
+            const typedAgentEvents = ['notes', 'followups', 'suggestions', 'flags', 'reminders', 'scores', 'timeline', 'recommendations'];
+            if (data.type === 'agent_result' || typedAgentEvents.includes(data.type)) {
+                const agent = data.agent || data.type;
                 const payload = data.payload;
                 
                 log(`Agent ${agent}: ${JSON.stringify(payload).substring(0, 50)}...`, 'info');
@@ -840,6 +845,37 @@
                         document.getElementById('reminders').innerHTML = '<div class="note-item strength">All mandatory questions covered!</div>';
                     }
                 }
+
+                if ((agent === 'question_gen' || data.type === 'suggestions') && payload.next_question) {
+                    document.getElementById('suggestedQuestion').textContent = payload.next_question;
+                }
+
+                if ((agent === 'followup' || data.type === 'followups') && payload.probe) {
+                    const container = document.getElementById('followupProbes');
+                    container.insertAdjacentHTML('afterbegin', `<div class="probe-item">${payload.probe}</div>`);
+                }
+
+                if ((agent === 'notes' || data.type === 'notes') && payload.note) {
+                    const container = document.getElementById('notes');
+                    container.insertAdjacentHTML('afterbegin', `<div class="note-item ${payload.category || ''}"><div class="note-type">${payload.category || 'Note'}</div>${payload.note}</div>`);
+                }
+            }
+        }
+
+        function appendTranscriptChunk(chunk) {
+            const transcript = document.getElementById('transcript');
+            const speaker = chunk.speaker_name || chunk.speaker || 'unknown';
+            const speakerClass = chunk.speaker || 'unknown';
+            const time = chunk.created_at ? new Date(chunk.created_at).toLocaleTimeString() : new Date().toLocaleTimeString();
+            const html = `<div class="transcript-entry">
+                <span class="transcript-speaker ${speakerClass}">${speaker}:</span>
+                <span class="transcript-time">${time}</span>
+                <div>${chunk.text}</div>
+            </div>`;
+            if (transcript.textContent.includes('Waiting for speech')) {
+                transcript.innerHTML = html;
+            } else {
+                transcript.insertAdjacentHTML('beforeend', html);
             }
         }
         
@@ -982,7 +1018,7 @@
             const backendUrl = document.getElementById('backendUrl').value;
             const meetingId = document.getElementById('zoomMeetingId').value.replace(/\s/g, '');
             const meetingPassword = document.getElementById('zoomMeetingPassword').value;
-            const displayName = document.getElementById('botDisplayName').value || 'AI Interview Copilot';
+            const displayName = document.getElementById('botDisplayName').value || 'Eazy Recruit Bot';
             
             if (!meetingId) {
                 log('Please enter a Zoom Meeting ID', 'error');

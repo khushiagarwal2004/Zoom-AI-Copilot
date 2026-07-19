@@ -84,6 +84,19 @@ class Settings(BaseSettings):
     zoom_webhook_secret: str = ""
     zoom_verification_token: str = ""
 
+    # Dedicated Zoom participant bot credentials
+    bot_email: str = ""
+    bot_password: str = ""
+    bot_name: str = "Eazy Recruit Bot"
+    bot_user_data_dir: str = ".playwright/zoom-bot"
+    bot_headless: bool = True
+    bot_login_required: bool = False
+    bot_debug_dir: str = "data/zoom-debug"
+    # TEMP DEBUG SETTINGS: keep Playwright join runs short while diagnosing Zoom UI.
+    # Restore to 90 seconds / 3 retries after the join workflow is stable.
+    bot_join_timeout_seconds: int = 30
+    bot_max_join_retries: int = 1
+
     # =========================================================================
     # LangGraph Configuration
     # =========================================================================
@@ -142,6 +155,21 @@ class Settings(BaseSettings):
         if os.environ.get("GROQ_API_KEY"):
             return "groq"
         return "mock"
+
+    @field_validator("debug", mode="before")
+    @classmethod
+    def parse_debug(cls, v: str | bool | None) -> bool:
+        """Accept common deployment labels in DEBUG without crashing settings."""
+        if isinstance(v, bool):
+            return v
+        if v is None:
+            return False
+        normalized = str(v).strip().lower()
+        if normalized in {"1", "true", "yes", "on", "debug", "dev", "development"}:
+            return True
+        if normalized in {"0", "false", "no", "off", "release", "prod", "production"}:
+            return False
+        return False
 
 
 @lru_cache

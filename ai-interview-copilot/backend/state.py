@@ -16,7 +16,7 @@ import redis.asyncio as redis
 from pydantic import BaseModel
 import os
 from config import settings
-from models import AgentOutput, InterviewContext, InterviewState, TranscriptChunk
+from models import AgentOutput, InterviewContext, InterviewState, Participant, SessionStatus, TranscriptChunk
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +85,24 @@ class RedisSessionStore:
         key = f"session:{state.session_id}:state"
         await client.hset(key, mapping={
             "session_id": state.session_id,
+            "status": state.status.value,
+            "meeting_id": state.meeting_id or state.context.meeting_id,
+            "meeting_uuid": state.meeting_uuid or "",
+            "participants": "[]",
+            "metadata": "{}",
             "job_description": state.context.job_description,
             "resume_text": state.context.resume_text,
             "mandatory_hr_questions": json.dumps(state.context.mandatory_hr_questions),
             "company_guidelines": state.context.company_guidelines,
+            "meeting_url": state.context.meeting_url,
+            "meeting_password": state.context.meeting_password,
             "suggested_next_question": "",
             "created_at": state.created_at.isoformat(),
             "updated_at": state.updated_at.isoformat(),
+            "connected_at": "",
+            "streaming_started_at": "",
+            "ended_at": "",
+            "failure_reason": "",
         })
         await client.expire(key, SESSION_TTL)
 
@@ -133,12 +144,23 @@ class RedisSessionStore:
 
         return InterviewState(
             session_id=data.get("session_id", session_id),
+            status=SessionStatus(data.get("status", SessionStatus.CREATED.value)),
             context=InterviewContext(
                 job_description=data.get("job_description", ""),
                 resume_text=data.get("resume_text", ""),
                 mandatory_hr_questions=json.loads(data.get("mandatory_hr_questions", "[]")),
                 company_guidelines=data.get("company_guidelines", ""),
+                meeting_id=data.get("meeting_id", ""),
+                meeting_url=data.get("meeting_url", ""),
+                meeting_password=data.get("meeting_password", ""),
             ),
+            meeting_id=data.get("meeting_id") or None,
+            meeting_uuid=data.get("meeting_uuid") or None,
+            participants=[
+                Participant(**participant)
+                for participant in json.loads(data.get("participants", "[]") or "[]")
+            ],
+            metadata=json.loads(data.get("metadata", "{}") or "{}"),
             transcript=transcript,
             asked_questions=list(asked_questions),
             suggested_next_question=data.get("suggested_next_question") or None,
@@ -147,6 +169,10 @@ class RedisSessionStore:
             agent_log=[],  # Agent logs are stored in Postgres
             created_at=datetime.fromisoformat(data["created_at"]) if data.get("created_at") else _now(),
             updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else _now(),
+            connected_at=datetime.fromisoformat(data["connected_at"]) if data.get("connected_at") else None,
+            streaming_started_at=datetime.fromisoformat(data["streaming_started_at"]) if data.get("streaming_started_at") else None,
+            ended_at=datetime.fromisoformat(data["ended_at"]) if data.get("ended_at") else None,
+            failure_reason=data.get("failure_reason") or None,
         )
 
     async def require(self, session_id: str) -> InterviewState:
@@ -197,6 +223,49 @@ class RedisSessionStore:
         await client.hset(state_key, "updated_at", _now().isoformat())
 
         return await self.require(chunk.session_id)
+
+    async def update_session_state(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        *,
+        meeting_id: str | None = None,
+        meeting_uuid: str | None = None,
+        participants: list[Participant] | None = None,
+        metadata: dict[str, Any] | None = None,
+        failure_reason: str | None = None,
+    ) -> InterviewState:
+        """Update lifecycle and live metadata for a session."""
+        client = self._get_client()
+        now = _now()
+        mapping: dict[str, str] = {
+            "status": status.value,
+            "updated_at": now.isoformat(),
+        }
+        if meeting_id is not None:
+            mapping["meeting_id"] = meeting_id
+        if meeting_uuid is not None:
+            mapping["meeting_uuid"] = meeting_uuid
+        if participants is not None:
+            mapping["participants"] = json.dumps([p.model_dump(mode="json") for p in participants])
+        if metadata is not None:
+            mapping["metadata"] = json.dumps(metadata)
+        if failure_reason is not None:
+            mapping["failure_reason"] = failure_reason
+        if status == SessionStatus.CONNECTED:
+            mapping["connected_at"] = now.isoformat()
+        elif status == SessionStatus.STREAMING:
+            mapping["streaming_started_at"] = now.isoformat()
+        elif status in {SessionStatus.ENDED, SessionStatus.FAILED}:
+            mapping["ended_at"] = now.isoformat()
+
+        await client.hset(f"session:{session_id}:state", mapping=mapping)
+        state = await self.require(session_id)
+        await self.publish_update(
+            session_id,
+            {"type": "session_state", "status": status.value, "state": state.model_dump(mode="json")},
+        )
+        return state
 
     async def get_transcript_window(
         self, session_id: str, window_size: int = 10
@@ -408,11 +477,45 @@ class InMemorySessionStore:
     async def append_transcript(self, chunk: TranscriptChunk) -> InterviewState:
         state = await self.require(chunk.session_id)
         with self._lock:
+            if chunk.sequence_no < 0:
+                chunk.sequence_no = len(state.transcript)
             state.transcript.append(chunk)
             state.transcript = state.transcript[-TRANSCRIPT_WINDOW:]
             state.updated_at = _now()
             self._maybe_persist(state)
         return state
+
+    async def update_session_state(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        *,
+        meeting_id: str | None = None,
+        meeting_uuid: str | None = None,
+        participants: list[Participant] | None = None,
+        metadata: dict[str, Any] | None = None,
+        failure_reason: str | None = None,
+    ) -> InterviewState:
+        state = await self.require(session_id)
+        with self._lock:
+            state.status = status
+            state.meeting_id = meeting_id if meeting_id is not None else state.meeting_id
+            state.meeting_uuid = meeting_uuid if meeting_uuid is not None else state.meeting_uuid
+            state.participants = participants if participants is not None else state.participants
+            state.metadata = metadata if metadata is not None else state.metadata
+            state.failure_reason = failure_reason if failure_reason is not None else state.failure_reason
+            now = _now()
+            if status == SessionStatus.CONNECTED:
+                state.connected_at = now
+            elif status == SessionStatus.STREAMING:
+                state.streaming_started_at = now
+            elif status in {SessionStatus.ENDED, SessionStatus.FAILED}:
+                state.ended_at = now
+            state.updated_at = now
+        return state
+
+    async def publish_update(self, session_id: str, message: dict[str, Any]) -> None:
+        return None
 
     async def apply_agent_output(self, output: AgentOutput) -> InterviewState:
         state = await self.require(output.session_id)

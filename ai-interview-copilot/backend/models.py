@@ -9,7 +9,8 @@ models held in memory (see state.py).
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from enum import Enum
+from typing import Any, Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -31,6 +32,33 @@ class InterviewContext(BaseModel):
     resume_text: str = ""
     mandatory_hr_questions: list[str] = Field(default_factory=list)
     company_guidelines: str = ""
+    meeting_id: str = ""
+    meeting_url: str = ""
+    meeting_password: str = ""
+
+
+class SessionStatus(str, Enum):
+    CREATED = "CREATED"
+    JOINING = "JOINING"
+    CONNECTED = "CONNECTED"
+    STREAMING = "STREAMING"
+    ENDED = "ENDED"
+    FAILED = "FAILED"
+
+
+class SpeakerRole(str, Enum):
+    RECRUITER = "recruiter"
+    CANDIDATE = "candidate"
+    BOT = "bot"
+    UNKNOWN = "unknown"
+
+
+class Participant(BaseModel):
+    participant_id: str
+    display_name: str
+    role: SpeakerRole = SpeakerRole.UNKNOWN
+    zoom_user_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class TranscriptChunk(BaseModel):
@@ -42,9 +70,16 @@ class TranscriptChunk(BaseModel):
     """
 
     session_id: str
-    speaker: Literal["candidate", "recruiter"]
+    speaker: Literal["candidate", "recruiter", "bot", "unknown"]
     text: str
     sequence_no: int
+    speaker_id: str | None = None
+    speaker_name: str | None = None
+    role: SpeakerRole | None = None
+    start_seconds: float | None = None
+    end_seconds: float | None = None
+    confidence: float | None = None
+    is_final: bool = True
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -69,7 +104,12 @@ class InterviewState(BaseModel):
     """
 
     session_id: str = Field(default_factory=lambda: str(uuid4()))
+    status: SessionStatus = SessionStatus.CREATED
     context: InterviewContext = Field(default_factory=InterviewContext)
+    meeting_id: str | None = None
+    meeting_uuid: str | None = None
+    participants: list[Participant] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
     transcript: list[TranscriptChunk] = Field(default_factory=list)
     asked_questions: list[str] = Field(default_factory=list)
     suggested_next_question: Optional[str] = None
@@ -78,3 +118,14 @@ class InterviewState(BaseModel):
     agent_log: list[AgentOutput] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
+    connected_at: datetime | None = None
+    streaming_started_at: datetime | None = None
+    ended_at: datetime | None = None
+    failure_reason: str | None = None
+
+
+class Report(BaseModel):
+    session_id: str
+    json_report: dict[str, Any]
+    markdown_report: str
+    created_at: datetime = Field(default_factory=_now)

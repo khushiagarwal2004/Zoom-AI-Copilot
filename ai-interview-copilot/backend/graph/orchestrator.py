@@ -17,8 +17,12 @@ from typing import Annotated, Any, Literal, Sequence, TypedDict
 
 from langgraph.graph import END, StateGraph
 from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.managed.is_last_step import IsLastStep
+
+try:
+    from langgraph.checkpoint.postgres import PostgresSaver
+except ImportError:  # Optional dependency: langgraph-checkpoint-postgres
+    PostgresSaver = None
 
 from models import AgentOutput, InterviewState, TranscriptChunk
 
@@ -28,6 +32,22 @@ logger = logging.getLogger(__name__)
 # =========================================================================
 # Graph State Definition
 # =========================================================================
+
+def merge_agent_outputs(
+    left: Sequence[AgentOutput],
+    right: Sequence[AgentOutput],
+) -> Sequence[AgentOutput]:
+    """Merge agent outputs (reducer for the graph)."""
+    return list(left) + list(right)
+
+
+def merge_errors(
+    left: Sequence[str],
+    right: Sequence[str],
+) -> Sequence[str]:
+    """Merge errors (reducer for the graph)."""
+    return list(left) + list(right)
+
 
 class GraphState(TypedDict):
     """State passed between nodes in the graph."""
@@ -41,30 +61,13 @@ class GraphState(TypedDict):
     interview_state: InterviewState
     
     # Agent outputs from current run
-    agent_outputs: Annotated[Sequence[AgentOutput], "accumulated outputs"]
+    agent_outputs: Annotated[Sequence[AgentOutput], merge_agent_outputs]
     
     # Control flow
     is_last_step: IsLastStep
     
     # Errors
-    errors: Annotated[Sequence[str], "accumulated errors"]
-
-
-def merge_agent_outputs(
-    left: Sequence[AgentOutput], 
-    right: Sequence[AgentOutput]
-) -> Sequence[AgentOutput]:
-    """Merge agent outputs (reducer for the graph)."""
-    return list(left) + list(right)
-
-
-def merge_errors(
-    left: Sequence[str],
-    right: Sequence[str]
-) -> Sequence[str]:
-    """Merge errors (reducer for the graph)."""
-    return list(left) + list(right)
-
+    errors: Annotated[Sequence[str], merge_errors]
 
 # =========================================================================
 # Agent Node Functions
@@ -78,7 +81,7 @@ async def question_gen_node(state: GraphState) -> dict:
     
     try:
         output = question_gen.run(interview_state)
-        return {"agent_outputs": [output]}
+        return {"agent_outputs": [output] if output else []}
     except Exception as e:
         logger.error(f"question_gen error: {e}")
         return {"errors": [f"question_gen: {str(e)}"]}
@@ -238,12 +241,13 @@ def should_run_fast_agents(state: GraphState) -> Literal["run", "skip"]:
 
 
 def should_run_reasoning_agents(state: GraphState) -> Literal["run", "skip"]:
-    """Run reasoning agents periodically."""
+    """Run reasoning agents every 2-3 finalized candidate responses."""
     interview_state = state["interview_state"]
-    transcript_length = len(interview_state.transcript)
-    
-    # Run every 5 chunks
-    if transcript_length % 5 == 0 and transcript_length > 0:
+    candidate_responses = [
+        chunk for chunk in interview_state.transcript if chunk.speaker == "candidate"
+    ]
+
+    if len(candidate_responses) >= 2 and len(candidate_responses) % 3 == 0:
         return "run"
     return "skip"
 
@@ -293,40 +297,30 @@ class InterviewGraph:
         # Define entry point
         builder.set_entry_point("question_gen")
         
-        # Fast tier agents (always run) - parallel edges
+        # Fast tier agents (considered on every finalized transcript)
         builder.add_edge("question_gen", "followup")
         builder.add_edge("followup", "notes")
+        builder.add_edge("notes", "reminder")
         
         # Conditional edges for reasoning agents
         builder.add_conditional_edges(
-            "notes",
+            "reminder",
             should_run_reasoning_agents,
             {
                 "run": "resume_verification",
-                "skip": "knowledge_explainer",
+                "skip": END,
             }
         )
         
         # Reasoning tier agents (periodic)
         builder.add_edge("resume_verification", "skill_scoring")
-        builder.add_edge("skill_scoring", "knowledge_explainer")
-        
-        # Knowledge explainer conditions
-        builder.add_conditional_edges(
-            "knowledge_explainer",
-            lambda s: should_run_reasoning_agents(s),
-            {
-                "run": "timeline",
-                "skip": "monitoring",
-            }
-        )
-        
+        builder.add_edge("skill_scoring", "timeline")
         builder.add_edge("timeline", "monitoring")
-        builder.add_edge("monitoring", "reminder")
+        builder.add_edge("monitoring", "knowledge_explainer")
         
         # Recommendation at the end
         builder.add_conditional_edges(
-            "reminder",
+            "knowledge_explainer",
             should_run_recommendation,
             {
                 "run": "recommendation",
@@ -346,6 +340,11 @@ class InterviewGraph:
         
         # Set up checkpointer
         if checkpointer_type == "postgres":
+            if PostgresSaver is None:
+                logger.warning("PostgresSaver is unavailable; using memory checkpointer")
+                self._checkpointer = MemorySaver()
+                self._compiled = self._graph.compile(checkpointer=self._checkpointer)
+                return self._compiled
             from config import settings
             from psycopg import connect
             
