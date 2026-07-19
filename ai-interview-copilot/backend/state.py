@@ -16,7 +16,7 @@ import redis.asyncio as redis
 from pydantic import BaseModel
 import os
 from config import settings
-from models import AgentOutput, InterviewContext, InterviewState, TranscriptChunk
+from models import AgentOutput, InterviewContext, InterviewState, Participant, SessionStatus, TranscriptChunk
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +85,18 @@ class RedisSessionStore:
         key = f"session:{state.session_id}:state"
         await client.hset(key, mapping={
             "session_id": state.session_id,
+            "status": state.status,
+            "meeting_id": state.meeting_id or "",
+            "meeting_uuid": state.meeting_uuid or "",
             "job_description": state.context.job_description,
             "resume_text": state.context.resume_text,
             "mandatory_hr_questions": json.dumps(state.context.mandatory_hr_questions),
             "company_guidelines": state.context.company_guidelines,
             "suggested_next_question": "",
+            "metadata": json.dumps(state.metadata),
             "created_at": state.created_at.isoformat(),
             "updated_at": state.updated_at.isoformat(),
+            "ended_at": "",
         })
         await client.expire(key, SESSION_TTL)
 
@@ -131,22 +136,32 @@ class RedisSessionStore:
         notes_raw = await client.lrange(notes_key, 0, -1)
         notes = [json.loads(n) for n in notes_raw] if notes_raw else []
 
+        participants_key = f"session:{session_id}:participants"
+        participants_raw = await client.lrange(participants_key, 0, -1)
+        participants = [Participant(**json.loads(p)) for p in participants_raw] if participants_raw else []
+
         return InterviewState(
             session_id=data.get("session_id", session_id),
+            status=data.get("status", "CREATED"),
+            meeting_id=data.get("meeting_id") or None,
+            meeting_uuid=data.get("meeting_uuid") or None,
             context=InterviewContext(
                 job_description=data.get("job_description", ""),
                 resume_text=data.get("resume_text", ""),
                 mandatory_hr_questions=json.loads(data.get("mandatory_hr_questions", "[]")),
                 company_guidelines=data.get("company_guidelines", ""),
             ),
+            participants=participants,
             transcript=transcript,
             asked_questions=list(asked_questions),
             suggested_next_question=data.get("suggested_next_question") or None,
             followup_probes=list(probes),
             notes=notes,
             agent_log=[],  # Agent logs are stored in Postgres
+            metadata=json.loads(data.get("metadata", "{}")),
             created_at=datetime.fromisoformat(data["created_at"]) if data.get("created_at") else _now(),
             updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else _now(),
+            ended_at=datetime.fromisoformat(data["ended_at"]) if data.get("ended_at") else None,
         )
 
     async def require(self, session_id: str) -> InterviewState:
@@ -160,6 +175,62 @@ class RedisSessionStore:
         """Check if session exists."""
         client = self._get_client()
         return await client.exists(f"session:{session_id}:state") > 0
+
+    async def update_session_status(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        metadata: dict[str, Any] | None = None,
+    ) -> InterviewState:
+        """Update the canonical live lifecycle state."""
+        client = self._get_client()
+        key = f"session:{session_id}:state"
+        if not await client.exists(key):
+            raise KeyError(f"Unknown session_id: {session_id}")
+
+        now = _now()
+        mapping: dict[str, str] = {
+            "status": status,
+            "updated_at": now.isoformat(),
+        }
+        if status in {"ENDED", "FAILED"}:
+            mapping["ended_at"] = now.isoformat()
+        if metadata:
+            existing = await client.hget(key, "metadata") or "{}"
+            merged = json.loads(existing)
+            merged.update(metadata)
+            mapping["metadata"] = json.dumps(merged)
+            if "meeting_id" in metadata:
+                mapping["meeting_id"] = str(metadata["meeting_id"] or "")
+            if "meeting_uuid" in metadata:
+                mapping["meeting_uuid"] = str(metadata["meeting_uuid"] or "")
+
+        await client.hset(key, mapping=mapping)
+        state = await self.require(session_id)
+        await self.publish_update(
+            session_id,
+            {"type": "session_status", "status": status, "state": state.model_dump()},
+        )
+        return state
+
+    async def upsert_participants(
+        self,
+        session_id: str,
+        participants: list[Participant],
+    ) -> InterviewState:
+        """Replace the live participant cache for a session."""
+        client = self._get_client()
+        key = f"session:{session_id}:participants"
+        await client.delete(key)
+        for participant in participants:
+            await client.rpush(key, participant.model_dump_json())
+        await client.expire(key, SESSION_TTL)
+        state = await self.require(session_id)
+        await self.publish_update(
+            session_id,
+            {"type": "participants", "participants": [p.model_dump() for p in participants]},
+        )
+        return state
 
     # =========================================================================
     # Transcript Operations
@@ -453,6 +524,42 @@ class InMemorySessionStore:
 
     async def get_asked_questions(self, session_id: str) -> list[str]:
         return self._sessions.get(session_id, InterviewState()).asked_questions
+
+    async def update_session_status(
+        self,
+        session_id: str,
+        status: SessionStatus,
+        metadata: dict[str, Any] | None = None,
+    ) -> InterviewState:
+        state = await self.require(session_id)
+        with self._lock:
+            state.status = status
+            state.metadata.update(metadata or {})
+            if metadata:
+                state.meeting_id = metadata.get("meeting_id", state.meeting_id)
+                state.meeting_uuid = metadata.get("meeting_uuid", state.meeting_uuid)
+            state.updated_at = _now()
+            if status in {"ENDED", "FAILED"}:
+                state.ended_at = state.updated_at
+            self._maybe_persist(state)
+        return state
+
+    async def upsert_participants(
+        self,
+        session_id: str,
+        participants: list[Participant],
+    ) -> InterviewState:
+        state = await self.require(session_id)
+        with self._lock:
+            state.participants = participants
+            state.updated_at = _now()
+            self._maybe_persist(state)
+        return state
+
+    async def publish_update(
+        self, session_id: str, message: dict[str, Any]
+    ) -> None:
+        return None
 
     async def delete_session(self, session_id: str) -> None:
         with self._lock:

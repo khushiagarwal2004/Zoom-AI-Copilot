@@ -1,15 +1,9 @@
-"""
-Core data models for Phase 1.
-
-In the full architecture these live in graph/state.py and are backed by
-Redis + Postgres. For Phase 1 we keep everything as simple Pydantic
-models held in memory (see state.py).
-"""
+"""Core data models for the interview copilot runtime."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -33,18 +27,38 @@ class InterviewContext(BaseModel):
     company_guidelines: str = ""
 
 
-class TranscriptChunk(BaseModel):
-    """A single finalized utterance.
+SpeakerRole = Literal["candidate", "recruiter", "bot", "unknown"]
+SessionStatus = Literal["CREATED", "JOINING", "CONNECTED", "STREAMING", "ENDED", "FAILED"]
 
-    In the full system this arrives via streaming STT + diarization over
-    Kafka's `transcript.final` topic. In Phase 1 it arrives via a REST
-    POST (or the sample script), simulating that event.
-    """
+
+class Participant(BaseModel):
+    """A Zoom participant observed or inferred during an interview."""
+
+    participant_id: str
+    name: str = ""
+    email: str = ""
+    role: SpeakerRole = "unknown"
+    is_bot: bool = False
+    joined_at: datetime = Field(default_factory=_now)
+    left_at: Optional[datetime] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TranscriptChunk(BaseModel):
+    """A single transcript utterance produced by streaming STT."""
 
     session_id: str
-    speaker: Literal["candidate", "recruiter"]
+    speaker: SpeakerRole
     text: str
     sequence_no: int
+    speaker_id: Optional[str] = None
+    speaker_name: Optional[str] = None
+    role: SpeakerRole = "unknown"
+    start_seconds: Optional[float] = None
+    end_seconds: Optional[float] = None
+    confidence: Optional[float] = None
+    is_final: bool = True
+    source: str = "deepgram"
     created_at: datetime = Field(default_factory=_now)
 
 
@@ -69,12 +83,27 @@ class InterviewState(BaseModel):
     """
 
     session_id: str = Field(default_factory=lambda: str(uuid4()))
+    status: SessionStatus = "CREATED"
+    meeting_id: Optional[str] = None
+    meeting_uuid: Optional[str] = None
     context: InterviewContext = Field(default_factory=InterviewContext)
+    participants: list[Participant] = Field(default_factory=list)
     transcript: list[TranscriptChunk] = Field(default_factory=list)
     asked_questions: list[str] = Field(default_factory=list)
     suggested_next_question: Optional[str] = None
     followup_probes: list[str] = Field(default_factory=list)
     notes: list[dict] = Field(default_factory=list)
     agent_log: list[AgentOutput] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
+    ended_at: Optional[datetime] = None
+
+
+class InterviewReport(BaseModel):
+    """Durable report generated when an interview ends."""
+
+    session_id: str
+    json_payload: dict[str, Any]
+    markdown: str
+    created_at: datetime = Field(default_factory=_now)

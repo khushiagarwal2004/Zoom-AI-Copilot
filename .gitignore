@@ -3,3 +3,6 @@ __pycache__
 venv
 data
 sessions\*
+bot_chrome_profile
+backend/.zoom-bot-profile/*
+ai-interview-copilot/backend/.zoom-bot-profile/*

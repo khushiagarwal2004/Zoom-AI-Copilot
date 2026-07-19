@@ -9,15 +9,22 @@ CREATE EXTENSION IF NOT EXISTS vector;
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS sessions (
     session_id VARCHAR(36) PRIMARY KEY,
+    meeting_id TEXT,
+    meeting_uuid TEXT,
     job_description TEXT,
     resume_text TEXT,
     mandatory_hr_questions JSONB DEFAULT '[]'::jsonb,
     company_guidelines TEXT,
-    status VARCHAR(20) DEFAULT 'active',
+    status VARCHAR(20) DEFAULT 'CREATED',
+    metadata JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW(),
     ended_at TIMESTAMPTZ
 );
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS meeting_id TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS meeting_uuid TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
 
 -- ============================================================================
 -- Transcript Chunks Table
@@ -25,16 +32,53 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS transcript_chunks (
     id SERIAL PRIMARY KEY,
     session_id VARCHAR(36) NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-    speaker VARCHAR(20) NOT NULL CHECK (speaker IN ('candidate', 'recruiter')),
+    speaker VARCHAR(20) NOT NULL CHECK (speaker IN ('candidate', 'recruiter', 'bot', 'unknown')),
+    speaker_id TEXT,
+    speaker_name TEXT,
+    role VARCHAR(20) DEFAULT 'unknown' CHECK (role IN ('candidate', 'recruiter', 'bot', 'unknown')),
     text TEXT NOT NULL,
     sequence_no INTEGER NOT NULL,
+    start_seconds DOUBLE PRECISION,
+    end_seconds DOUBLE PRECISION,
+    confidence DOUBLE PRECISION,
+    source VARCHAR(50) DEFAULT 'deepgram',
     created_at TIMESTAMPTZ DEFAULT NOW(),
     embedding vector(1536),  -- OpenAI ada-002 dimension, adjust for your embedding model
     UNIQUE(session_id, sequence_no)
 );
 
+ALTER TABLE transcript_chunks DROP CONSTRAINT IF EXISTS transcript_chunks_speaker_check;
+ALTER TABLE transcript_chunks ADD CONSTRAINT transcript_chunks_speaker_check CHECK (speaker IN ('candidate', 'recruiter', 'bot', 'unknown'));
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS speaker_id TEXT;
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS speaker_name TEXT;
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS role VARCHAR(20) DEFAULT 'unknown';
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS start_seconds DOUBLE PRECISION;
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS end_seconds DOUBLE PRECISION;
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS confidence DOUBLE PRECISION;
+ALTER TABLE transcript_chunks ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'deepgram';
+
 CREATE INDEX idx_transcript_session ON transcript_chunks(session_id);
 CREATE INDEX idx_transcript_created ON transcript_chunks(created_at DESC);
+
+-- ============================================================================
+-- Participants Table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS participants (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR(36) NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    participant_id TEXT NOT NULL,
+    name TEXT,
+    email TEXT,
+    role VARCHAR(20) DEFAULT 'unknown' CHECK (role IN ('candidate', 'recruiter', 'bot', 'unknown')),
+    is_bot BOOLEAN DEFAULT FALSE,
+    metadata JSONB DEFAULT '{}'::jsonb,
+    joined_at TIMESTAMPTZ DEFAULT NOW(),
+    left_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(session_id, participant_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_participants_session ON participants(session_id);
 
 -- ============================================================================
 -- Interview Notes Table
@@ -154,6 +198,20 @@ CREATE TABLE IF NOT EXISTS recommendations (
 );
 
 CREATE INDEX idx_recommendations_session ON recommendations(session_id);
+
+-- ============================================================================
+-- Interview Reports Table
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS interview_reports (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR(36) NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    json_payload JSONB NOT NULL,
+    markdown TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reports_session ON interview_reports(session_id);
 
 -- ============================================================================
 -- Function to update timestamps

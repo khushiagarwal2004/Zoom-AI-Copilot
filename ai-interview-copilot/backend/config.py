@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     zoom_webhook_secret: str = ""
     zoom_verification_token: str = ""
 
+    # Dedicated Zoom user used by the visible interview bot.
+    bot_email: str = ""
+    bot_password: str = ""
+    bot_name: str = "AI Interview Copilot"
+    bot_user_data_dir: str = ".zoom-bot-profile"
+    bot_headless: bool = True
+    bot_join_retries: int = 3
+    bot_join_timeout_seconds: int = 90
+    bot_verify_timeout_seconds: int = 45
+
     # =========================================================================
     # LangGraph Configuration
     # =========================================================================

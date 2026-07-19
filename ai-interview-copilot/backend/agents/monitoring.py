@@ -49,6 +49,8 @@ Respond with ONLY a JSON object:
 
 def should_run(state: InterviewState) -> bool:
     """Run periodically throughout the interview."""
+    if state.status in {"ENDED", "completed"}:
+        return len(state.transcript) > 0
     candidate_responses = [c for c in state.transcript if c.speaker == "candidate"]
     recruiter_responses = [c for c in state.transcript if c.speaker == "recruiter"]
     

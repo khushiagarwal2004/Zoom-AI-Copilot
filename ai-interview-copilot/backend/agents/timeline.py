@@ -48,6 +48,8 @@ CRITICAL_PATTERNS = [
 
 def should_run(state: InterviewState) -> bool:
     """Run after each candidate response."""
+    if state.status in {"ENDED", "completed"}:
+        return len(state.transcript) > 0
     return bool(state.transcript) and state.transcript[-1].speaker == "candidate"
 
 

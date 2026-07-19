@@ -44,7 +44,8 @@ If no concerns, return verification_status: "clear" and empty discrepancies arra
 
 def should_run(state: InterviewState) -> bool:
     """Run when there's enough transcript to analyze."""
-    # Run after at least 3 candidate responses
+    if state.status in {"ENDED", "completed"}:
+        return bool(state.context.resume_text) and len(state.transcript) > 0
     candidate_responses = [
         c for c in state.transcript if c.speaker == "candidate"
     ]

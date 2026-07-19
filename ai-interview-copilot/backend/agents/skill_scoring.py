@@ -68,6 +68,8 @@ def extract_skills_from_jd(jd: str) -> list[str]:
 
 def should_run(state: InterviewState) -> bool:
     """Run periodically when candidate has provided substantive responses."""
+    if state.status in {"ENDED", "completed"}:
+        return len(state.transcript) > 0
     candidate_responses = [
         c for c in state.transcript if c.speaker == "candidate"
     ]

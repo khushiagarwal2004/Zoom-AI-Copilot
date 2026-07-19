@@ -68,6 +68,10 @@ class DatabaseRepository:
         mandatory_hr_questions: list[str] | None = None,
         company_guidelines: str = "",
         session_id: str | None = None,
+        status: str = "CREATED",
+        meeting_id: str | None = None,
+        meeting_uuid: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a new interview session."""
         session_id = session_id or str(uuid4())
@@ -78,15 +82,19 @@ class DatabaseRepository:
                 """
                 INSERT INTO sessions (session_id, job_description, resume_text, 
                                       mandatory_hr_questions, company_guidelines, 
-                                      status, created_at, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                      status, meeting_id, meeting_uuid, metadata,
+                                      created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 """,
                 session_id,
                 job_description,
                 resume_text,
                 json.dumps(mandatory_hr_questions or []),
                 company_guidelines,
-                "active",
+                status,
+                meeting_id,
+                meeting_uuid,
+                json.dumps(metadata or {}),
                 now,
                 now,
             )
@@ -97,7 +105,10 @@ class DatabaseRepository:
             "resume_text": resume_text,
             "mandatory_hr_questions": mandatory_hr_questions or [],
             "company_guidelines": company_guidelines,
-            "status": "active",
+            "status": status,
+            "meeting_id": meeting_id,
+            "meeting_uuid": meeting_uuid,
+            "metadata": metadata or {},
             "created_at": now,
             "updated_at": now,
         }
@@ -109,7 +120,7 @@ class DatabaseRepository:
                 """
                 SELECT session_id, job_description, resume_text, 
                        mandatory_hr_questions, company_guidelines,
-                       status, created_at, updated_at, ended_at
+                       status, meeting_id, meeting_uuid, metadata, created_at, updated_at, ended_at
                 FROM sessions WHERE session_id = $1
                 """,
                 session_id,
@@ -119,21 +130,29 @@ class DatabaseRepository:
             return dict(row)
 
     async def update_session_status(
-        self, session_id: str, status: str
+        self,
+        session_id: str,
+        status: str,
+        metadata: dict[str, Any] | None = None,
     ) -> bool:
-        """Update session status (active, completed, cancelled)."""
+        """Update session lifecycle status."""
         now = _now()
-        ended_at = now if status == "completed" else None
+        ended_at = now if status in {"ENDED", "FAILED", "completed"} else None
 
         async with await self._get_connection() as conn:
             result = await conn.execute(
                 """
-                UPDATE sessions SET status = $2, ended_at = $3, updated_at = $4
+                UPDATE sessions
+                SET status = $2,
+                    ended_at = COALESCE($3, ended_at),
+                    metadata = metadata || $4::jsonb,
+                    updated_at = $5
                 WHERE session_id = $1
                 """,
                 session_id,
                 status,
                 ended_at,
+                json.dumps(metadata or {}),
                 now,
             )
             return result.split()[-1] == "1"
@@ -174,6 +193,13 @@ class DatabaseRepository:
         speaker: str,
         text: str,
         sequence_no: int,
+        speaker_id: str | None = None,
+        speaker_name: str | None = None,
+        role: str | None = None,
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        confidence: float | None = None,
+        source: str = "deepgram",
         embedding: list[float] | None = None,
     ) -> dict[str, Any]:
         """Append a transcript chunk to the session."""
@@ -183,14 +209,25 @@ class DatabaseRepository:
             row = await conn.fetchrow(
                 """
                 INSERT INTO transcript_chunks 
-                (session_id, speaker, text, sequence_no, created_at, embedding)
-                VALUES ($1, $2, $3, $4, $5, $6)
-                RETURNING id, session_id, speaker, text, sequence_no, created_at
+                (session_id, speaker, speaker_id, speaker_name, role, text, sequence_no,
+                 start_seconds, end_seconds, confidence, source, created_at, embedding)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                ON CONFLICT (session_id, sequence_no)
+                DO UPDATE SET text = EXCLUDED.text, speaker = EXCLUDED.speaker
+                RETURNING id, session_id, speaker, speaker_id, speaker_name, role, text, sequence_no,
+                          start_seconds, end_seconds, confidence, source, created_at
                 """,
                 session_id,
                 speaker,
+                speaker_id,
+                speaker_name,
+                role or speaker,
                 text,
                 sequence_no,
+                start_seconds,
+                end_seconds,
+                confidence,
+                source,
                 now,
                 embedding,
             )
@@ -230,6 +267,58 @@ class DatabaseRepository:
                 window_size,
             )
             return list(reversed([dict(row) for row in rows]))
+
+    # =========================================================================
+    # Participant Operations
+    # =========================================================================
+
+    async def upsert_participant(
+        self,
+        session_id: str,
+        participant_id: str,
+        name: str = "",
+        email: str = "",
+        role: str = "unknown",
+        is_bot: bool = False,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        now = _now()
+        async with await self._get_connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO participants
+                (session_id, participant_id, name, email, role, is_bot, metadata, joined_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+                ON CONFLICT (session_id, participant_id)
+                DO UPDATE SET name = EXCLUDED.name,
+                              email = EXCLUDED.email,
+                              role = EXCLUDED.role,
+                              is_bot = EXCLUDED.is_bot,
+                              metadata = participants.metadata || EXCLUDED.metadata,
+                              updated_at = EXCLUDED.updated_at
+                """,
+                session_id,
+                participant_id,
+                name,
+                email,
+                role,
+                is_bot,
+                json.dumps(metadata or {}),
+                now,
+            )
+
+    async def list_participants(self, session_id: str) -> list[dict[str, Any]]:
+        async with await self._get_connection() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT participant_id, name, email, role, is_bot, metadata, joined_at, left_at
+                FROM participants
+                WHERE session_id = $1
+                ORDER BY joined_at ASC
+                """,
+                session_id,
+            )
+            return [dict(row) for row in rows]
 
     # =========================================================================
     # Notes Operations
@@ -512,6 +601,45 @@ class DatabaseRepository:
                 session_id,
             )
             return [dict(row) for row in rows]
+
+    # =========================================================================
+    # Report Operations
+    # =========================================================================
+
+    async def store_report(
+        self,
+        session_id: str,
+        json_payload: dict[str, Any],
+        markdown: str,
+    ) -> None:
+        now = _now()
+        async with await self._get_connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO interview_reports (session_id, json_payload, markdown, created_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (session_id)
+                DO UPDATE SET json_payload = EXCLUDED.json_payload,
+                              markdown = EXCLUDED.markdown,
+                              created_at = EXCLUDED.created_at
+                """,
+                session_id,
+                json.dumps(json_payload, default=str),
+                markdown,
+                now,
+            )
+
+    async def get_report(self, session_id: str) -> dict[str, Any] | None:
+        async with await self._get_connection() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT session_id, json_payload, markdown, created_at
+                FROM interview_reports
+                WHERE session_id = $1
+                """,
+                session_id,
+            )
+            return dict(row) if row else None
 
     # =========================================================================
     # Document Embedding Operations (RAG)
