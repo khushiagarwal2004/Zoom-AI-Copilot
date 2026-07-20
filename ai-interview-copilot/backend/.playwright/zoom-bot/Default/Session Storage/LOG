@@ -1,11 +1,6 @@
-2026/07/20-04:18:30.973 2bf4 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/MANIFEST-000001
-2026/07/20-04:18:30.974 2bf4 Recovering log #3
-2026/07/20-04:18:30.976 2bf4 Level-0 table #3: started
-2026/07/20-04:18:30.989 2bf4 Level-0 table #3: 246587 bytes OK
-2026/07/20-04:18:30.989 2bf4 Recovering log #4
-2026/07/20-04:18:30.990 2bf4 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/000004.log 
-2026/07/20-04:18:30.991 2bf4 Delete type=0 #3
-2026/07/20-04:18:30.992 2bf4 Delete type=2 #5
-2026/07/20-04:22:42.815 8194 Level-0 table #6: started
-2026/07/20-04:22:42.831 8194 Level-0 table #6: 239844 bytes OK
-2026/07/20-04:22:42.834 8194 Delete type=0 #4
+2026/07/20-23:27:00.179 8e08 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/MANIFEST-000001
+2026/07/20-23:27:00.210 8e08 Recovering log #33
+2026/07/20-23:27:00.211 8e08 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/000033.log 
+2026/07/20-23:36:41.500 6770 Level-0 table #37: started
+2026/07/20-23:36:41.531 6770 Level-0 table #37: 241392 bytes OK
+2026/07/20-23:36:41.533 6770 Delete type=0 #33

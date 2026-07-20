@@ -46,6 +46,7 @@ class BotSession:
     bot_participant: Participant | None = None
     heartbeat_task: asyncio.Task | None = None
     audio_task: asyncio.Task | None = None
+    audio_poll_task: asyncio.Task | None = None
    
     # Audio capture
     audio_stream: Optional[Any] = None
@@ -53,6 +54,9 @@ class BotSession:
     stt_session_id: Optional[str] = None
     transcript_segments: int = 0
     audio_chunks_captured: int = 0
+    audio_capture_failed: bool = False
+    first_pcm_logged: bool = False
+    first_deepgram_audio_logged: bool = False
  
  
 @dataclass
@@ -260,23 +264,29 @@ class ZoomBotService:
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--autoplay-policy=no-user-gesture-required",
-                "--deny-permission-prompts",
+                "--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream",
             ],
         )
-        return await self._playwright.chromium.launch_persistent_context(
+        context = await self._playwright.chromium.launch_persistent_context(
             user_data_dir=str(user_data_dir),
             headless=self._config.headless if self._config else True,
             viewport={"width": 1280, "height": 720},
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            permissions=["microphone"],
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--disable-infobars",
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--autoplay-policy=no-user-gesture-required",
-                "--deny-permission-prompts",
+                "--use-fake-device-for-media-stream",
+                "--use-fake-ui-for-media-stream",
             ],
         )
+        await context.add_init_script(self._audio_capture_script())
+        logger.info("Zoom audio capture init script registered for session %s", session_id)
+        return context
 
     def _attach_page_logging(self, page, session_id: str) -> None:
         """Capture browser-side errors that explain failed Zoom joins."""
@@ -441,6 +451,10 @@ class ZoomBotService:
         last_snapshot_at = 0.0
         while asyncio.get_event_loop().time() < deadline:
             made_progress = False
+            blocking_state = await self._detect_blocking_state(page)
+            if blocking_state:
+                await self._log_page_snapshot(page, f"blocked-{blocking_state}")
+                raise RuntimeError(f"Zoom join blocked by page state: {blocking_state}")
             for selector in joined_selectors:
                 if await self._query_selector_in_page_or_frames(page, selector):
                     logger.info("[ZOOM STEP] Waiting room or meeting detected")
@@ -453,10 +467,6 @@ class ZoomBotService:
                     if session_id:
                         await self._save_debug_step(page, session_id, "07_waiting_room")
                     return True
-            blocking_state = await self._detect_blocking_state(page)
-            if blocking_state:
-                await self._log_page_snapshot(page, f"blocked-{blocking_state}")
-                raise RuntimeError(f"Zoom join blocked by page state: {blocking_state}")
             for selector in blocking_selectors:
                 if await self._query_selector_in_page_or_frames(page, selector):
                     await self._log_page_snapshot(page, f"blocked-{selector}")
@@ -690,6 +700,7 @@ class ZoomBotService:
             "signin_required": r"sign in to join",
             "meeting_ended": r"meeting has ended",
             "invalid_meeting": r"invalid meeting|meeting link is invalid",
+            "removed_by_host": r"unable to rejoin.*previously removed by the host|you (?:have been|were) removed from (?:this )?(?:meeting|webinar) by the host",
             "wrong_passcode": r"wrong passcode|incorrect passcode",
         }
         text_by_frame = await self._collect_visible_text_by_frame(page)
@@ -891,7 +902,9 @@ class ZoomBotService:
             'text=/meeting has ended/i',
             'text=/unable to join/i',
             'text=/wrong passcode/i',
-            'text=/removed/i',
+            'text=/unable to rejoin.*removed by the host/i',
+            'text=/previously removed by the host/i',
+            'text=/you (?:have been|were) removed(?: from (?:this )?(?:meeting|webinar))?/i',
             'text=/web client.*disabled/i',
             'text=/sign in to join/i',
             'text=/captcha/i',
@@ -954,10 +967,33 @@ class ZoomBotService:
             # Define transcript callback
             async def on_transcript(chunk: TranscriptChunk):
                 session.transcript_segments += 1
+                if session.transcript_segments == 1:
+                    logger.info("[AUDIO STEP] First transcript received")
+                logger.info(
+                    "Deepgram transcript received for bot_session=%s interview_session=%s seq=%s speaker=%s chars=%s",
+                    session.session_id,
+                    session.interview_session_id,
+                    chunk.sequence_no,
+                    chunk.speaker,
+                    len(chunk.text),
+                )
                
                 # Call external callback if set
                 if self._on_transcript_callback:
-                    await self._on_transcript_callback(session.interview_session_id, chunk)
+                    result = self._on_transcript_callback(session.interview_session_id, chunk)
+                    if asyncio.iscoroutine(result):
+                        await result
+                    logger.info(
+                        "Transcript chunk sent to backend transcript endpoint for interview_session=%s seq=%s",
+                        session.interview_session_id,
+                        chunk.sequence_no,
+                    )
+                else:
+                    logger.warning(
+                        "No transcript callback registered for bot_session=%s; chunk seq=%s was not forwarded",
+                        session.session_id,
+                        chunk.sequence_no,
+                    )
            
             transcript_session_id = session.interview_session_id or session.session_id
             session.stt_session_id = transcript_session_id
@@ -968,77 +1004,733 @@ class ZoomBotService:
                 session_id=transcript_session_id,
                 on_transcript=on_transcript
             )
+            logger.info(
+                "Audio capture start: STT session ready for bot_session=%s interview_session=%s stt_session=%s",
+                session.session_id,
+                session.interview_session_id,
+                transcript_session_id,
+            )
+
+            await self._join_computer_audio(session)
            
             # Inject audio capture script into page
             await self._inject_audio_capture(session)
            
             logger.info(f"Audio capture started for session {session.session_id}")
+            if session.page:
+                await self._wait_for_audio_source(session, timeout_seconds=30)
            
         except Exception as e:
             logger.error(f"Audio capture error: {e}")
-            session.is_active = False
+            session.audio_capture_failed = True
  
-    async def _inject_audio_capture(self, session: BotSession) -> None:
-        """Inject JavaScript to capture audio from the meeting."""
-        # This script captures audio from the Web Audio API
-        capture_script = """
-        () => {
-            const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-            if (!AudioContextCtor) return false;
-
+    @staticmethod
+    def _audio_capture_script() -> str:
+        """Install a browser-side audio tap for Zoom media streams."""
+        return """
+        (() => {
+            if (window.__zoomBotAudioCaptureInstalled) {
+                if (window.__zoomBotScanAudioElements) window.__zoomBotScanAudioElements();
+                return true;
+            }
+            window.__zoomBotAudioCaptureInstalled = true;
             window.capturedAudioData = window.capturedAudioData || [];
-            window.capturedAudioSources = window.capturedAudioSources || new WeakSet();
-            window.zoomBotAudioContext = window.zoomBotAudioContext || new AudioContextCtor({ sampleRate: 16000 });
+            window.zoomBotAudioStats = window.zoomBotAudioStats || {
+                attachedSources: 0,
+                chunksQueued: 0,
+                lastSource: "",
+                lastChunkAt: null,
+                remoteAudioTracks: [],
+                peerConnectionCount: 0,
+                errors: [],
+            };
+            window.zoomBotPeerConnections = window.zoomBotPeerConnections || [];
+            const attachedTracks = new WeakSet();
+            const attachedElements = new WeakSet();
+            const tappedAudioNodes = new WeakSet();
+            let connectPatchActive = false;
 
-            const attachAudio = (audio) => {
-                if (!audio || !audio.srcObject || window.capturedAudioSources.has(audio)) return;
-                window.capturedAudioSources.add(audio);
-                const source = window.zoomBotAudioContext.createMediaStreamSource(audio.srcObject);
-                const processor = window.zoomBotAudioContext.createScriptProcessor(4096, 1, 1);
-
-                processor.onaudioprocess = (event) => {
-                    const inputData = event.inputBuffer.getChannelData(0);
-                    const pcmData = new Int16Array(inputData.length);
-                    for (let i = 0; i < inputData.length; i++) {
-                        const s = Math.max(-1, Math.min(1, inputData[i]));
-                        pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                    }
-                    window.capturedAudioData.push(Array.from(new Uint8Array(pcmData.buffer)));
-                    if (window.capturedAudioData.length > 200) {
-                        window.capturedAudioData.splice(0, window.capturedAudioData.length - 200);
-                    }
-                };
-
-                source.connect(processor);
-                processor.connect(window.zoomBotAudioContext.destination);
+            const recordError = (message) => {
+                window.zoomBotAudioStats.errors.push(String(message).slice(0, 200));
+                if (window.zoomBotAudioStats.errors.length > 10) {
+                    window.zoomBotAudioStats.errors.shift();
+                }
             };
 
-            document.querySelectorAll('audio').forEach(attachAudio);
-            if (!window.zoomBotAudioObserver) {
-                window.zoomBotAudioObserver = new MutationObserver(() => {
-                    document.querySelectorAll('audio').forEach(attachAudio);
+            const getContext = () => {
+                const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContextCtor) return null;
+                if (!window.zoomBotAudioContext) {
+                    window.zoomBotAudioContext = new AudioContextCtor({ sampleRate: 16000 });
+                }
+                if (window.zoomBotAudioContext.state === "suspended") {
+                    window.zoomBotAudioContext.resume().catch(() => {});
+                }
+                return window.zoomBotAudioContext;
+            };
+
+            const downsampleTo16k = (inputData, inputSampleRate) => {
+                const sourceRate = inputSampleRate || 16000;
+                if (sourceRate === 16000) return inputData;
+                const ratio = sourceRate / 16000;
+                const outputLength = Math.max(1, Math.floor(inputData.length / ratio));
+                const output = new Float32Array(outputLength);
+                for (let i = 0; i < outputLength; i++) {
+                    const start = Math.floor(i * ratio);
+                    const end = Math.min(inputData.length, Math.floor((i + 1) * ratio));
+                    let sum = 0;
+                    let count = 0;
+                    for (let j = start; j < end; j++) {
+                        sum += inputData[j];
+                        count += 1;
+                    }
+                    output[i] = count ? sum / count : inputData[start] || 0;
+                }
+                return output;
+            };
+
+            const enqueuePcm = (inputData, inputSampleRate) => {
+                const samples = downsampleTo16k(inputData, inputSampleRate);
+                const pcmData = new Int16Array(samples.length);
+                for (let i = 0; i < samples.length; i++) {
+                    const s = Math.max(-1, Math.min(1, samples[i]));
+                    pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+                }
+                window.capturedAudioData.push(Array.from(new Uint8Array(pcmData.buffer)));
+                window.zoomBotAudioStats.chunksQueued += 1;
+                window.zoomBotAudioStats.lastChunkAt = new Date().toISOString();
+                if (window.capturedAudioData.length > 400) {
+                    window.capturedAudioData.splice(0, window.capturedAudioData.length - 400);
+                }
+            };
+
+            const tapAudioNode = (node, sourceName) => {
+                try {
+                    if (!node || tappedAudioNodes.has(node) || !node.context) return false;
+                    const context = node.context;
+                    const processor = context.createScriptProcessor(4096, 1, 1);
+                    processor.onaudioprocess = (event) => enqueuePcm(
+                        event.inputBuffer.getChannelData(0),
+                        event.inputBuffer.sampleRate || context.sampleRate
+                    );
+                    tappedAudioNodes.add(node);
+                    window.zoomBotAudioStats.attachedSources += 1;
+                    window.zoomBotAudioStats.lastSource = sourceName;
+                    window.zoomBotAudioStats.webAudioTaps = (window.zoomBotAudioStats.webAudioTaps || 0) + 1;
+                    window.zoomBotAudioStats.lastSampleRate = context.sampleRate;
+                    connectPatchActive = true;
+                    node.connect(processor);
+                    processor.connect(context.destination);
+                    connectPatchActive = false;
+                    console.info("[AUDIO STEP] Remote audio source detected", sourceName, "webaudio");
+                    return true;
+                } catch (error) {
+                    connectPatchActive = false;
+                    recordError(error && error.message ? error.message : error);
+                    return false;
+                }
+            };
+
+            const patchAudioNodeConnect = () => {
+                try {
+                    if (!window.AudioNode || window.AudioNode.prototype.__zoomBotConnectPatched) return;
+                    const originalConnect = window.AudioNode.prototype.connect;
+                    window.AudioNode.prototype.connect = function(destination, ...args) {
+                        const result = originalConnect.call(this, destination, ...args);
+                        try {
+                            const destinationName = destination && destination.constructor ? destination.constructor.name : "";
+                            if (!connectPatchActive && destinationName === "AudioDestinationNode") {
+                                tapAudioNode(this, "webaudio-destination");
+                            }
+                        } catch (error) {
+                            recordError(error && error.message ? error.message : error);
+                        }
+                        return result;
+                    };
+                    window.AudioNode.prototype.__zoomBotConnectPatched = true;
+                } catch (error) {
+                    recordError(error && error.message ? error.message : error);
+                }
+            };
+
+            const attachStream = (stream, sourceName) => {
+                try {
+                    if (!stream || !stream.getAudioTracks) return false;
+                    const tracks = stream.getAudioTracks().filter((track) => track && !attachedTracks.has(track));
+                    if (!tracks.length) return false;
+                    tracks.forEach((track) => attachedTracks.add(track));
+                    const context = getContext();
+                    if (!context) return false;
+                    const audioStream = new MediaStream(tracks);
+                    const source = context.createMediaStreamSource(audioStream);
+                    const processor = context.createScriptProcessor(4096, 1, 1);
+                    processor.onaudioprocess = (event) => enqueuePcm(
+                        event.inputBuffer.getChannelData(0),
+                        event.inputBuffer.sampleRate || context.sampleRate
+                    );
+                    source.connect(processor);
+                    processor.connect(context.destination);
+                    window.zoomBotAudioStats.attachedSources += tracks.length;
+                    window.zoomBotAudioStats.lastSource = sourceName;
+                    window.zoomBotAudioStats.lastSampleRate = context.sampleRate;
+                    window.zoomBotAudioStats.remoteAudioTracks = tracks.map((track) => ({
+                        id: track.id,
+                        kind: track.kind,
+                        label: track.label,
+                        enabled: track.enabled,
+                        muted: track.muted,
+                        readyState: track.readyState,
+                    }));
+                    console.info("[AUDIO STEP] Remote audio source detected", sourceName, tracks.length);
+                    return true;
+                } catch (error) {
+                    recordError(error && error.message ? error.message : error);
+                    return false;
+                }
+            };
+
+            patchAudioNodeConnect();
+            window.__zoomBotAttachAudioStream = attachStream;
+            window.__zoomBotScanAudioElements = () => {
+                document.querySelectorAll("audio, video").forEach((element) => {
+                    try {
+                        if (attachedElements.has(element)) return;
+                        const stream = element.srcObject || (element.captureStream ? element.captureStream() : null);
+                        if (attachStream(stream, element.tagName.toLowerCase())) {
+                            attachedElements.add(element);
+                        }
+                    } catch (error) {
+                        recordError(error && error.message ? error.message : error);
+                    }
                 });
-                window.zoomBotAudioObserver.observe(document.body, { childList: true, subtree: true });
+            };
+
+            const NativeRTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+            if (NativeRTCPeerConnection && !NativeRTCPeerConnection.__zoomBotWrapped) {
+                const WrappedRTCPeerConnection = function(...args) {
+                    const pc = new NativeRTCPeerConnection(...args);
+                    window.zoomBotPeerConnections.push(pc);
+                    window.zoomBotAudioStats.peerConnectionCount = window.zoomBotPeerConnections.length;
+                    pc.addEventListener("track", (event) => {
+                        if (event.track && event.track.kind === "audio") {
+                            const stream = event.streams && event.streams[0]
+                                ? event.streams[0]
+                                : new MediaStream([event.track]);
+                            attachStream(stream, "rtc-track");
+                        }
+                    });
+                    return pc;
+                };
+                WrappedRTCPeerConnection.prototype = NativeRTCPeerConnection.prototype;
+                Object.setPrototypeOf(WrappedRTCPeerConnection, NativeRTCPeerConnection);
+                WrappedRTCPeerConnection.__zoomBotWrapped = true;
+                window.RTCPeerConnection = WrappedRTCPeerConnection;
+                if (window.webkitRTCPeerConnection) {
+                    window.webkitRTCPeerConnection = WrappedRTCPeerConnection;
+                }
             }
 
+            window.__zoomBotCollectMediaDiagnostics = () => {
+                const describeTrack = (track) => track ? ({
+                    id: track.id,
+                    kind: track.kind,
+                    label: track.label,
+                    enabled: track.enabled,
+                    muted: track.muted,
+                    readyState: track.readyState,
+                }) : null;
+                const mediaElements = Array.from(document.querySelectorAll("audio, video")).map((element, index) => {
+                    const stream = element.srcObject || null;
+                    return {
+                        index,
+                        tagName: element.tagName,
+                        id: element.id || "",
+                        className: element.className || "",
+                        paused: element.paused,
+                        muted: element.muted,
+                        volume: element.volume,
+                        hasSrcObject: Boolean(stream),
+                        audioTracks: stream && stream.getAudioTracks ? stream.getAudioTracks().map(describeTrack) : [],
+                        videoTracks: stream && stream.getVideoTracks ? stream.getVideoTracks().map(describeTrack) : [],
+                    };
+                });
+                const peerConnections = (window.zoomBotPeerConnections || []).map((pc, index) => {
+                    let receivers = [];
+                    try {
+                        receivers = pc.getReceivers().map((receiver) => ({
+                            track: describeTrack(receiver.track),
+                        }));
+                    } catch (error) {
+                        receivers = [{ error: String(error) }];
+                    }
+                    return {
+                        index,
+                        connectionState: pc.connectionState,
+                        iceConnectionState: pc.iceConnectionState,
+                        signalingState: pc.signalingState,
+                        receivers,
+                    };
+                });
+                return {
+                    stats: window.zoomBotAudioStats,
+                    mediaElements,
+                    peerConnections,
+                };
+            };
+
+            window.__zoomBotScanAudioElements();
+            if (!window.zoomBotAudioObserver && document.body) {
+                window.zoomBotAudioObserver = new MutationObserver(() => window.__zoomBotScanAudioElements());
+                window.zoomBotAudioObserver.observe(document.body, { childList: true, subtree: true });
+            }
             return true;
-        }
+        })()
         """
-       
+
+    async def _inject_audio_capture(self, session: BotSession) -> None:
+        """Inject JavaScript to capture audio from the meeting."""
         try:
-            await session.page.evaluate(capture_script)
+            attached_targets = 0
+            for target, frame_url in self._iter_page_and_frames(session.page):
+                try:
+                    installed = await target.evaluate(self._audio_capture_script())
+                    if installed:
+                        attached_targets += 1
+                        logger.info(
+                            "Audio capture hook installed for bot_session=%s frame=%s",
+                            session.session_id,
+                            frame_url,
+                        )
+                except Exception as frame_error:
+                    logger.debug(
+                        "Audio capture hook skipped for bot_session=%s frame=%s error=%s",
+                        session.session_id,
+                        frame_url,
+                        frame_error,
+                    )
            
             # Start polling for audio data
-            asyncio.create_task(self._poll_audio_data(session))
+            session.audio_poll_task = asyncio.create_task(self._poll_audio_data(session))
+            stats = await self._get_audio_capture_stats(session)
+            logger.info(
+                "Audio capture polling started for bot_session=%s targets=%s stats=%s",
+                session.session_id,
+                attached_targets,
+                stats,
+            )
            
         except Exception as e:
             logger.error(f"Failed to inject audio capture: {e}")
+
+    async def _get_audio_capture_stats(self, session: BotSession) -> dict[str, Any]:
+        try:
+            return await session.page.evaluate(
+                "window.zoomBotAudioStats || { attachedSources: 0, chunksQueued: 0, errors: ['capture stats unavailable'] }"
+            )
+        except Exception as e:
+            return {"error": str(e)}
+
+    async def _join_computer_audio(self, session: BotSession) -> bool:
+        """Connect receive-side computer audio without enabling the bot microphone."""
+        page = session.page
+        if page is None:
+            return False
+
+        join_audio_patterns = [
+            r"^audio$",
+            r"^join audio$",
+            r"^join audio by computer$",
+            r"^join with computer audio$",
+            r"^computer audio$",
+            r"^join computer audio$",
+        ]
+        connected_patterns = [
+            r"mute",
+            r"unmute",
+            r"leave audio",
+            r"audio settings",
+        ]
+
+        try:
+            if await self._audio_ui_connected(page, connected_patterns) and not await self._audio_join_button_visible(page):
+                await self._ensure_bot_microphone_muted(page)
+                logger.info("[AUDIO STEP] Computer audio connected")
+                return True
+
+            clicked_any = False
+            for _ in range(3):
+                if await self._click_audio_control(page, join_audio_patterns, timeout=600):
+                    clicked_any = True
+                    logger.info("[AUDIO STEP] Join Audio control detected")
+                    logger.info("[AUDIO STEP] Joining computer audio")
+                    await asyncio.sleep(0.4)
+                    await self._handle_audio_continue_without_microphone_dialog(page)
+                    await asyncio.sleep(0.8)
+                    continue
+                break
+
+            for _ in range(8):
+                diagnostics = await self._collect_media_diagnostics(page)
+                logger.info("Zoom media diagnostics after audio join: %s", json.dumps(diagnostics, default=str)[:3000])
+                if await self._audio_ui_connected(page, connected_patterns):
+                    await self._ensure_bot_microphone_muted(page)
+                    logger.info("[AUDIO STEP] Computer audio connected")
+                    return True
+                if clicked_any and not await self._audio_join_button_visible(page):
+                    await self._ensure_bot_microphone_muted(page)
+                    logger.info("[AUDIO STEP] Computer audio connected")
+                    return True
+                await asyncio.sleep(1)
+
+            logger.warning("Computer audio did not show connected UI after join attempts")
+            return False
+        except Exception as e:
+            logger.warning("Computer audio join failed for bot_session=%s: %s", session.session_id, e)
+            return False
+
+    async def _ensure_bot_microphone_muted(self, page) -> bool:
+        """Mute Zoom if it exposes a live fake-microphone control."""
+        for target, frame_url in self._iter_page_and_frames(page):
+            try:
+                locator = target.get_by_role("button", name=re.compile(r"^mute(?: my audio)?$", re.IGNORECASE)).first
+                await locator.click(timeout=500)
+                logger.info("[AUDIO STEP] Bot microphone muted frame=%s", frame_url)
+                return True
+            except Exception:
+                logger.debug("Mute button not found by role frame=%s", frame_url)
+            try:
+                clicked = await target.evaluate(
+                    """
+                    () => {
+                        const visible = (element) => {
+                            const style = window.getComputedStyle(element);
+                            const rect = element.getBoundingClientRect();
+                            return style.visibility !== 'hidden' && style.display !== 'none' && rect.width && rect.height;
+                        };
+                        const candidates = Array.from(document.querySelectorAll('button,[role="button"]'));
+                        for (const candidate of candidates) {
+                            if (!visible(candidate)) continue;
+                            const text = [
+                                candidate.innerText || '',
+                                candidate.textContent || '',
+                                candidate.getAttribute('aria-label') || '',
+                            ].join(' ').replace(/\\s+/g, ' ').trim();
+                            if (/^mute( my audio)?$/i.test(text)) {
+                                candidate.click();
+                                return {
+                                    tagName: candidate.tagName,
+                                    ariaLabel: candidate.getAttribute('aria-label') || '',
+                                    text: text.slice(0, 120),
+                                };
+                            }
+                        }
+                        return null;
+                    }
+                    """
+                )
+                if clicked:
+                    logger.info("[AUDIO STEP] Bot microphone muted frame=%s element=%s", frame_url, clicked)
+                    return True
+            except Exception:
+                logger.debug("Mute button not found by DOM frame=%s", frame_url)
+        return False
+
+    async def _handle_audio_continue_without_microphone_dialog(self, page) -> bool:
+        """Click Zoom's post-join audio dialog while keeping the bot microphone disabled."""
+        patterns = [
+            r"^continue without microphone$",
+            r"continue without.*microphone",
+            r"continue without.*audio",
+        ]
+        for target, frame_url in self._iter_page_and_frames(page):
+            for pattern in patterns:
+                regex = re.compile(pattern, re.IGNORECASE)
+                try:
+                    locator = target.get_by_role("button", name=regex).first
+                    await locator.click(timeout=700)
+                    logger.info(
+                        "[AUDIO STEP] Continue-without-microphone clicked frame=%s pattern=%s",
+                        frame_url,
+                        pattern,
+                    )
+                    return True
+                except Exception:
+                    logger.debug("Audio continue-without-microphone role miss frame=%s pattern=%s", frame_url, pattern)
+                try:
+                    locator = target.get_by_text(regex).first
+                    handle = await locator.element_handle(timeout=700)
+                    clicked = await handle.evaluate(
+                        """
+                        (element) => {
+                            const clickable = element.closest('button,[role="button"],a,[tabindex],.zm-btn,.zmu-btn') || element;
+                            clickable.click();
+                            return {
+                                tagName: clickable.tagName,
+                                role: clickable.getAttribute('role') || '',
+                                text: (clickable.innerText || clickable.textContent || '').trim().slice(0, 120),
+                            };
+                        }
+                        """
+                    )
+                    logger.info(
+                        "[AUDIO STEP] Continue-without-microphone clicked frame=%s pattern=%s element=%s",
+                        frame_url,
+                        pattern,
+                        clicked,
+                    )
+                    return True
+                except Exception:
+                    logger.debug("Audio continue-without-microphone text miss frame=%s pattern=%s", frame_url, pattern)
+                try:
+                    clicked = await target.evaluate(
+                        """
+                        (patternSource) => {
+                            const regex = new RegExp(patternSource, 'i');
+                            const visible = (element) => {
+                                const style = window.getComputedStyle(element);
+                                const rect = element.getBoundingClientRect();
+                                return style.visibility !== 'hidden' && style.display !== 'none' && rect.width && rect.height;
+                            };
+                            const candidates = Array.from(document.querySelectorAll(
+                                'button,[role="button"],a,[tabindex],.zm-btn,.zmu-btn,.zmu-modal button,.zm-modal button'
+                            ));
+                            for (const candidate of candidates) {
+                                if (!visible(candidate)) continue;
+                                const text = [
+                                    candidate.innerText || '',
+                                    candidate.textContent || '',
+                                    candidate.getAttribute('aria-label') || '',
+                                ].join(' ').replace(/\\s+/g, ' ').trim();
+                                if (regex.test(text)) {
+                                    candidate.click();
+                                    return {
+                                        tagName: candidate.tagName,
+                                        role: candidate.getAttribute('role') || '',
+                                        ariaLabel: candidate.getAttribute('aria-label') || '',
+                                        text: text.slice(0, 160),
+                                    };
+                                }
+                            }
+                            return null;
+                        }
+                        """,
+                        pattern,
+                    )
+                    if clicked:
+                        logger.info(
+                            "[AUDIO STEP] Continue-without-microphone clicked frame=%s pattern=%s element=%s",
+                            frame_url,
+                            pattern,
+                            clicked,
+                        )
+                        return True
+                except Exception:
+                    logger.debug("Audio continue-without-microphone DOM miss frame=%s pattern=%s", frame_url, pattern)
+        return False
+
+    async def _click_audio_control(self, page, patterns: list[str], timeout: int = 500) -> bool:
+        for target, frame_url in self._iter_page_and_frames(page):
+            for pattern in patterns:
+                regex = re.compile(pattern, re.IGNORECASE)
+                try:
+                    locator = target.get_by_role("button", name=regex).first
+                    await locator.click(timeout=timeout)
+                    logger.info("Clicked audio control by role frame=%s pattern=%s", frame_url, pattern)
+                    return True
+                except Exception:
+                    logger.debug("Audio role control miss frame=%s pattern=%s", frame_url, pattern)
+                try:
+                    locator = target.get_by_text(regex).first
+                    handle = await locator.element_handle(timeout=timeout)
+                    clicked = await handle.evaluate(
+                        """
+                        (element) => {
+                            const clickable = element.closest('button,[role="button"],a,[tabindex],.footer-button-base__button,.zm-btn,.zmu-btn') || element;
+                            clickable.click();
+                            return {
+                                tagName: clickable.tagName,
+                                role: clickable.getAttribute('role') || '',
+                                text: (clickable.innerText || clickable.textContent || '').trim().slice(0, 120),
+                            };
+                        }
+                        """
+                    )
+                    logger.info("Clicked audio control by text frame=%s pattern=%s element=%s", frame_url, pattern, clicked)
+                    return True
+                except Exception:
+                    logger.debug("Audio text control miss frame=%s pattern=%s", frame_url, pattern)
+                try:
+                    clicked = await target.evaluate(
+                        """
+                        (patternSource) => {
+                            const regex = new RegExp(patternSource, 'i');
+                            const visible = (element) => {
+                                const style = window.getComputedStyle(element);
+                                const rect = element.getBoundingClientRect();
+                                return style.visibility !== 'hidden' && style.display !== 'none' && rect.width && rect.height;
+                            };
+                            const candidates = Array.from(document.querySelectorAll(
+                                'button,[role="button"],a,[tabindex],.join-audio-container__btn,.audio-option-menu button,.footer-button-base__button'
+                            ));
+                            for (const candidate of candidates) {
+                                if (!visible(candidate)) continue;
+                                const text = [
+                                    candidate.innerText || '',
+                                    candidate.textContent || '',
+                                    candidate.getAttribute('aria-label') || '',
+                                    candidate.getAttribute('class') || '',
+                                ].join(' ').replace(/\\s+/g, ' ').trim();
+                                if (/\\b(un)?mute\\b/i.test(text)) continue;
+                                const isAudioClass = candidate.matches('.join-audio-container__btn') ||
+                                    candidate.closest('.join-audio-container__btn,.audio-option-menu');
+                                if (regex.test(text) || (patternSource === '^audio$' && isAudioClass)) {
+                                    candidate.click();
+                                    return {
+                                        tagName: candidate.tagName,
+                                        role: candidate.getAttribute('role') || '',
+                                        ariaLabel: candidate.getAttribute('aria-label') || '',
+                                        className: candidate.getAttribute('class') || '',
+                                        text: text.slice(0, 160),
+                                    };
+                                }
+                            }
+                            return null;
+                        }
+                        """,
+                        pattern,
+                    )
+                    if clicked:
+                        logger.info("Clicked audio control by DOM scan frame=%s pattern=%s element=%s", frame_url, pattern, clicked)
+                        return True
+                except Exception:
+                    logger.debug("Audio DOM control miss frame=%s pattern=%s", frame_url, pattern)
+        return False
+
+    async def _audio_join_button_visible(self, page) -> bool:
+        selectors = [
+            'button:has-text("Join Audio")',
+            '[aria-label*="join audio" i]',
+            'text=/^join audio$/i',
+        ]
+        for target, _ in self._iter_page_and_frames(page):
+            try:
+                if await target.get_by_role("button", name=re.compile(r"^join audio$", re.IGNORECASE)).count():
+                    return True
+            except Exception:
+                continue
+            try:
+                button_text = await target.evaluate(
+                    """
+                    () => Array.from(document.querySelectorAll('button,[role="button"]'))
+                        .map((button) => [
+                            button.innerText || '',
+                            button.textContent || '',
+                            button.getAttribute('aria-label') || '',
+                        ].join(' ').replace(/\\s+/g, ' ').trim())
+                        .some((text) => /^join audio$/i.test(text) || /join audio/i.test(text))
+                    """
+                )
+                if button_text:
+                    return True
+            except Exception:
+                continue
+        if any([await self._query_selector_in_page_or_frames(page, selector) for selector in selectors]):
+            return True
+        return False
+
+    async def _audio_ui_connected(self, page, patterns: list[str]) -> bool:
+        for target, _ in self._iter_page_and_frames(page):
+            for pattern in patterns:
+                try:
+                    count = await target.get_by_role("button", name=re.compile(pattern, re.IGNORECASE)).count()
+                    if count:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    async def _collect_media_diagnostics(self, page) -> dict[str, Any]:
+        diagnostics: dict[str, Any] = {"frames": []}
+        for target, frame_url in self._iter_page_and_frames(page):
+            try:
+                frame_diagnostics = await target.evaluate(
+                    """
+                    () => {
+                        if (window.__zoomBotScanAudioElements) window.__zoomBotScanAudioElements();
+                        if (window.__zoomBotCollectMediaDiagnostics) {
+                            return window.__zoomBotCollectMediaDiagnostics();
+                        }
+                        const describeTrack = (track) => track ? ({
+                            id: track.id,
+                            kind: track.kind,
+                            label: track.label,
+                            enabled: track.enabled,
+                            muted: track.muted,
+                            readyState: track.readyState,
+                        }) : null;
+                        return {
+                            stats: window.zoomBotAudioStats || null,
+                            mediaElements: Array.from(document.querySelectorAll('audio, video')).map((element, index) => {
+                                const stream = element.srcObject || null;
+                                return {
+                                    index,
+                                    tagName: element.tagName,
+                                    hasSrcObject: Boolean(stream),
+                                    audioTracks: stream && stream.getAudioTracks ? stream.getAudioTracks().map(describeTrack) : [],
+                                    videoTracks: stream && stream.getVideoTracks ? stream.getVideoTracks().map(describeTrack) : [],
+                                };
+                            }),
+                            peerConnections: [],
+                        };
+                    }
+                    """
+                )
+                frame_diagnostics["frame"] = frame_url
+                diagnostics["frames"].append(frame_diagnostics)
+            except Exception as e:
+                diagnostics["frames"].append({"frame": frame_url, "error": str(e)})
+        return diagnostics
+
+    async def _wait_for_audio_source(self, session: BotSession, timeout_seconds: int = 30) -> bool:
+        deadline = asyncio.get_event_loop().time() + timeout_seconds
+        logged_remote = False
+        while session.is_active and asyncio.get_event_loop().time() < deadline:
+            stats = await self._get_audio_capture_stats(session)
+            attached = int(stats.get("attachedSources") or 0) if isinstance(stats, dict) else 0
+            queued = int(stats.get("chunksQueued") or 0) if isinstance(stats, dict) else 0
+            if attached > 0 and not logged_remote:
+                logger.info("[AUDIO STEP] Remote audio source detected")
+                logged_remote = True
+            if queued > 0:
+                logger.info("[AUDIO STEP] First PCM chunk captured")
+                session.first_pcm_logged = True
+                return True
+            await asyncio.sleep(1)
+
+        session.audio_capture_failed = True
+        logger.error(
+            "AUDIO_CAPTURE_FAILED bot_session=%s stats=%s diagnostics=%s",
+            session.session_id,
+            await self._get_audio_capture_stats(session),
+            json.dumps(await self._collect_media_diagnostics(session.page), default=str)[:5000] if session.page else {},
+        )
+        if session.page:
+            await self._save_debug_artifacts(session.page, session.session_id, "audio-capture-failed")
+            debug_dir = Path(self._config.debug_dir if self._config else "data/zoom-debug") / session.session_id
+            diagnostics_path = debug_dir / "audio-capture-failed-media.json"
+            diagnostics_path.write_text(
+                json.dumps(await self._collect_media_diagnostics(session.page), indent=2, default=str),
+                encoding="utf-8",
+            )
+            logger.info("Saved Zoom media diagnostics: %s", diagnostics_path)
+        return False
  
     async def _poll_audio_data(self, session: BotSession) -> None:
         """Poll captured audio data and send to Deepgram."""
         from stt.deepgram_client import get_stt_service
        
         stt_service = get_stt_service()
+        last_idle_log_at = 0.0
        
         while session.is_active:
             try:
@@ -1046,6 +1738,15 @@ class ZoomBotService:
                 audio_buffers = await session.page.evaluate("window.capturedAudioData ? window.capturedAudioData.splice(0, 10) : []")
                
                 if audio_buffers:
+                    if not session.first_pcm_logged:
+                        logger.info("[AUDIO STEP] First PCM chunk captured")
+                        session.first_pcm_logged = True
+                    logger.info(
+                        "Audio chunks captured for bot_session=%s batch=%s total_before_send=%s",
+                        session.session_id,
+                        len(audio_buffers),
+                        session.audio_chunks_captured,
+                    )
                     for buffer in audio_buffers:
                         # Convert back to bytes
                         audio_bytes = bytes(buffer)
@@ -1053,6 +1754,26 @@ class ZoomBotService:
                             sent = await stt_service.send_audio(session.stt_session_id or session.session_id, audio_bytes)
                             if sent:
                                 session.audio_chunks_captured += 1
+                                if not session.first_deepgram_audio_logged:
+                                    logger.info("[AUDIO STEP] First audio chunk sent to Deepgram")
+                                    session.first_deepgram_audio_logged = True
+                                if session.audio_chunks_captured <= 5 or session.audio_chunks_captured % 25 == 0:
+                                    logger.info(
+                                        "Audio chunk sent to Deepgram for bot_session=%s stt_session=%s chunks_sent=%s bytes=%s",
+                                        session.session_id,
+                                        session.stt_session_id or session.session_id,
+                                        session.audio_chunks_captured,
+                                        len(audio_bytes),
+                                    )
+                else:
+                    now = asyncio.get_event_loop().time()
+                    if now - last_idle_log_at > 10:
+                        logger.info(
+                            "Audio capture waiting for Zoom audio bot_session=%s stats=%s",
+                            session.session_id,
+                            await self._get_audio_capture_stats(session),
+                        )
+                        last_idle_log_at = now
                
                 await asyncio.sleep(0.1)  # Poll every 100ms
                
@@ -1088,6 +1809,8 @@ class ZoomBotService:
         session.is_active = False
        
         try:
+            await self._cancel_session_tasks(session)
+
             # End Deepgram session
             from stt.deepgram_client import get_stt_service
             stt_service = get_stt_service()
@@ -1129,11 +1852,24 @@ class ZoomBotService:
             logger.error(f"Error leaving meeting: {e}")
             return {"status": "error", "error": str(e)}
 
+    async def _cancel_session_tasks(self, session: BotSession) -> None:
+        tasks = [
+            task
+            for task in (session.heartbeat_task, session.audio_task, session.audio_poll_task)
+            if task and task is not asyncio.current_task()
+        ]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug("Session task ended during cleanup: %s", e)
+
     async def _close_session_browser(self, session: BotSession) -> None:
-        if session.heartbeat_task and session.heartbeat_task is not asyncio.current_task():
-            session.heartbeat_task.cancel()
-        if session.audio_task and session.audio_task is not asyncio.current_task():
-            session.audio_task.cancel()
+        await self._cancel_session_tasks(session)
         if session.context:
             await session.context.close()
             session.context = None

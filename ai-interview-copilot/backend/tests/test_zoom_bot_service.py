@@ -140,6 +140,14 @@ class FakePage:
         return FakeLocator()
 
     async def evaluate(self, script):
+        if "__zoomBotCollectMediaDiagnostics" in script:
+            return {
+                "stats": {"attachedSources": 0, "chunksQueued": 0, "errors": []},
+                "mediaElements": [],
+                "peerConnections": [],
+            }
+        if "zoomBotAudioStats" in script:
+            return {"attachedSources": 0, "chunksQueued": 0, "errors": []}
         for element in self.elements:
             text = element.text
             if "Continue without microphone and camera" in text or "Join without audio" in text:
@@ -152,6 +160,18 @@ class FakePage:
                     "text": clickable.text or element.text,
                 }
         return None
+
+
+class FakeAudioPage:
+    def __init__(self, batches):
+        self.batches = list(batches)
+
+    async def evaluate(self, script):
+        if "capturedAudioData" in script and "splice" in script:
+            return self.batches.pop(0) if self.batches else []
+        if "zoomBotAudioStats" in script:
+            return {"attachedSources": 1, "chunksQueued": 0, "errors": []}
+        return True
 
 
 class ZoomBotServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -271,6 +291,26 @@ class ZoomBotServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(page.selectors[audio_selector].clicked)
 
+    async def test_verify_joined_ignores_generic_removed_notification(self):
+        service = ZoomBotService(make_config())
+        page = FakePage()
+        joined_selector = '[data-testid="meeting-container"], .meeting-client, .footer-button-base, button[aria-label*="Leave"], button:has-text("Leave"), [aria-label*="meeting controls" i]'
+        page.selectors[joined_selector] = FakeElement()
+        page.selectors['text=/removed/i'] = FakeElement(text="user has been removed")
+
+        await service._verify_joined(page, "Eazy Recruit Bot")
+
+    async def test_verify_joined_fails_when_bot_was_removed_by_host(self):
+        service = ZoomBotService(make_config())
+        page = FakePage()
+        selector = 'text=/unable to rejoin.*removed by the host/i'
+        page.selectors[selector] = FakeElement(
+            text="You are unable to rejoin this meeting because you were previously removed by the host"
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "removed by the host"):
+            await service._verify_joined(page, "Eazy Recruit Bot")
+
     def test_build_join_urls_tries_invite_and_web_client_routes(self):
         urls = ZoomBotService._build_join_urls(
             "936 869 25026",
@@ -306,6 +346,95 @@ class ZoomBotServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls[0][0], "interview-session")
         self.assertEqual(session.stt_session_id, "interview-session")
+
+    async def test_capture_audio_forwards_transcript_chunk_to_backend_callback(self):
+        forwarded = []
+        transcript_chunk = TranscriptChunk(
+            session_id="interview-session",
+            speaker="candidate",
+            text="I built the payments service",
+            sequence_no=7,
+        )
+
+        class FakeSttService:
+            async def start_session(self, session_id, on_transcript):
+                await on_transcript(transcript_chunk)
+
+        service = ZoomBotService(make_config())
+        service.set_transcript_callback(lambda session_id, chunk: forwarded.append((session_id, chunk)))
+
+        async def fake_inject_audio_capture(session):
+            return None
+
+        service._inject_audio_capture = fake_inject_audio_capture
+        session = BotSession(
+            session_id="bot-session",
+            meeting_id="123456789",
+            interview_session_id="interview-session",
+        )
+
+        with patch("stt.deepgram_client.get_stt_service", return_value=FakeSttService()):
+            await service._capture_audio(session)
+
+        self.assertEqual(forwarded, [("interview-session", transcript_chunk)])
+        self.assertEqual(session.transcript_segments, 1)
+
+    async def test_poll_audio_data_sends_buffers_to_deepgram(self):
+        sent = []
+
+        class FakeSttService:
+            async def send_audio(self, session_id, audio_data):
+                sent.append((session_id, audio_data))
+                session.is_active = False
+                return True
+
+        service = ZoomBotService(make_config())
+        session = BotSession(
+            session_id="bot-session",
+            meeting_id="123456789",
+            interview_session_id="interview-session",
+            page=FakeAudioPage([[[1, 2, 3, 4]]]),
+            is_active=True,
+            stt_session_id="interview-session",
+        )
+
+        with patch("stt.deepgram_client.get_stt_service", return_value=FakeSttService()):
+            await service._poll_audio_data(session)
+
+        self.assertEqual(sent, [("interview-session", bytes([1, 2, 3, 4]))])
+        self.assertEqual(session.audio_chunks_captured, 1)
+
+    async def test_join_computer_audio_clicks_audio_controls_without_unmuting(self):
+        service = ZoomBotService(make_config())
+        join_audio = FakeElement(text="Join Audio", tag_name="button", remove_on_click=True)
+        computer_audio = FakeElement(text="Join Audio by Computer", tag_name="button", remove_on_click=True)
+        mute = FakeElement(text="Mute", tag_name="button")
+        unmute = FakeElement(text="Unmute", tag_name="button")
+        page = FakePage(elements=[join_audio, computer_audio, mute, unmute])
+        session = BotSession(
+            session_id="bot-session",
+            meeting_id="123456789",
+            page=page,
+            is_active=True,
+        )
+
+        connected = await service._join_computer_audio(session)
+
+        self.assertTrue(connected)
+        self.assertTrue(join_audio.clicked)
+        self.assertTrue(computer_audio.clicked)
+        self.assertTrue(mute.clicked)
+        self.assertFalse(unmute.clicked)
+
+    async def test_join_computer_audio_clicks_continue_without_microphone_dialog(self):
+        service = ZoomBotService(make_config())
+        continue_without_mic = FakeElement(text="Continue without microphone", tag_name="button", remove_on_click=True)
+        page = FakePage(elements=[continue_without_mic])
+
+        handled = await service._handle_audio_continue_without_microphone_dialog(page)
+
+        self.assertTrue(handled)
+        self.assertTrue(continue_without_mic.clicked)
 
 
 class SpeakerMappingTests(unittest.TestCase):

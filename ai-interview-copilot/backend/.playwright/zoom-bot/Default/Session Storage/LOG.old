@@ -1,5 +1,20 @@
-2026/07/20-04:10:14.878 884 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/MANIFEST-000001
-2026/07/20-04:10:14.879 884 Recovering log #3
-2026/07/20-04:10:14.880 884 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/000003.log 
-2026/07/20-04:10:33.332 32d0 Level-0 table #5: started
-2026/07/20-04:10:33.362 32d0 Level-0 table #5: 246587 bytes OK
+2026/07/20-21:05:42.684 2a60 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/MANIFEST-000001
+2026/07/20-21:05:42.685 2a60 Recovering log #28
+2026/07/20-21:05:42.686 2a60 Level-0 table #31: started
+2026/07/20-21:05:42.697 2a60 Level-0 table #31: 242743 bytes OK
+2026/07/20-21:05:42.697 2a60 Recovering log #31
+2026/07/20-21:05:42.698 2a60 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Session Storage/000031.log 
+2026/07/20-21:05:42.700 2a60 Delete type=0 #28
+2026/07/20-21:05:42.700 2a60 Delete type=2 #32
+2026/07/20-21:05:42.701 809c Compacting 4@0 + 1@1 files
+2026/07/20-21:05:42.718 809c Generated table #32@0: 17 keys, 718775 bytes
+2026/07/20-21:05:42.719 809c Compacted 4@0 + 1@1 files => 718775 bytes
+2026/07/20-21:05:42.719 809c compacted to: files[ 0 1 0 0 0 0 0 ]
+2026/07/20-21:05:42.720 809c Delete type=2 #22
+2026/07/20-21:05:42.720 809c Delete type=2 #24
+2026/07/20-21:05:42.720 809c Delete type=2 #26
+2026/07/20-21:05:42.720 809c Delete type=2 #29
+2026/07/20-21:05:42.720 809c Delete type=2 #31
+2026/07/20-21:08:12.598 809c Level-0 table #34: started
+2026/07/20-21:08:12.606 809c Level-0 table #34: 238424 bytes OK
+2026/07/20-21:08:12.607 809c Delete type=0 #31

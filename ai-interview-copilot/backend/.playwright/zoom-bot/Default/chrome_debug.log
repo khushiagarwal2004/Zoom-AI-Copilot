@@ -1,20 +1,11 @@
-[0720/041831.788:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041831.788:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041831.788:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041831.788:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041831.901:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041831.903:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041844.415:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/0b00ed2a-c54a-456d-8462-4d7ee84b55c7 (1)
-[0720/041844.713:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041844.717:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/d6d2d67e-14e2-4115-aac7-febb830b5466 (1)
-[0720/041844.717:INFO:CONSOLE:2525] "Sharing Version:  5187", source: blob:https://app.zoom.us/866c0d89-0065-4668-b413-0b7122a20680 (2525)
-[0720/041844.762:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041844.762:ERROR:content\public\browser\web_contents_delegate.cc:310] WebContentsDelegate::CheckMediaAccessPermission: Not supported.
-[0720/041844.764:INFO:CONSOLE:2525] "Video Version:  5187", source: blob:https://app.zoom.us/db9ce8c2-96f1-45a2-8203-9326b9a330fe (2525)
-[0720/041844.766:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/27f4d33c-e688-470b-9485-70d39cf7f177 (1)
-[0720/041845.583:INFO:CONSOLE:1] "not sharing decode type", source: blob:https://app.zoom.us/4421f871-d1a5-4851-b7c7-328902812865 (1)
-[0720/041845.667:INFO:CONSOLE:1] "Using matchMedia for dark mode detection undefined [object MediaQueryList] false", source: https://st1.zoom.us/fe-static/fe-whiteboard-dashboard/js/app.4e70e42a.js (1)
-[0720/042302.135:INFO:CONSOLE:1] "cancelConsume interval null requestID null", source: blob:https://app.zoom.us/0b00ed2a-c54a-456d-8462-4d7ee84b55c7 (1)
-[0720/042302.135:INFO:CONSOLE:1] "cancelConsume interval 8 requestID null", source: blob:https://app.zoom.us/eafa79fe-33c1-4832-9a97-f1d1ea636664 (1)
-[0720/042302.139:INFO:CONSOLE:1] "videoShare.closeMedia", source: blob:https://app.zoom.us/4421f871-d1a5-4851-b7c7-328902812865 (1)
-[0720/042302.139:INFO:CONSOLE:1] "videoShare.closeMedia", source: blob:https://app.zoom.us/eafa79fe-33c1-4832-9a97-f1d1ea636664 (1)
+[0720/232700.366:INFO:CONSOLE:83] "The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead. (https://bit.ly/audio-worklet)", source:  (83)
+[0720/232700.366:INFO:CONSOLE:97] "[AUDIO STEP] Remote audio source detected webaudio-destination webaudio", source:  (97)
+[0720/232708.960:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/0cd12f58-4cee-4921-9c52-5e88831d3f34 (1)
+[0720/232709.194:INFO:CONSOLE:2525] "Video Version:  5187", source: blob:https://app.zoom.us/addf2ffe-f48e-4170-b77c-e88f559f6d42 (2525)
+[0720/232709.194:INFO:CONSOLE:2525] "Sharing Version:  5187", source: blob:https://app.zoom.us/80a80f16-6e45-43d7-8385-9e8e53bb3a95 (2525)
+[0720/232709.201:INFO:CONSOLE:83] "The ScriptProcessorNode is deprecated. Use AudioWorkletNode instead. (https://bit.ly/audio-worklet)", source:  (83)
+[0720/232709.201:INFO:CONSOLE:97] "[AUDIO STEP] Remote audio source detected webaudio-destination webaudio", source:  (97)
+[0720/232709.431:INFO:CONSOLE:1] "Using matchMedia for dark mode detection undefined [object MediaQueryList] false", source: https://st1.zoom.us/fe-static/fe-whiteboard-dashboard/js/app.4e70e42a.js (1)
+[0720/232709.450:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/c9cd5394-8842-4e9e-8075-c3c79ca0697f (1)
+[0720/232709.450:INFO:CONSOLE:1] "Audio Version:  5187", source: blob:https://app.zoom.us/12ec5d80-11d5-4239-b67d-1db128cc2b69 (1)
+[0720/232709.585:INFO:CONSOLE:1] "not sharing decode type", source: blob:https://app.zoom.us/a64a78f1-ac4d-4df5-829f-11ba22a7699e (1)

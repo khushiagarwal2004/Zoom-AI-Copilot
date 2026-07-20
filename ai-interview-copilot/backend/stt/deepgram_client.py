@@ -64,6 +64,7 @@ class STTSession:
     is_active: bool = False
     reconnect_attempts: int = 0
     last_options: LiveOptions | None = None
+    event_loop: asyncio.AbstractEventLoop | None = None
  
  
 class DeepgramSTTService:
@@ -95,6 +96,7 @@ class DeepgramSTTService:
         session = STTSession(
             session_id=session_id,
             on_transcript=on_transcript,
+            event_loop=asyncio.get_running_loop(),
         )
         await self._open_connection(session)
         self._sessions[session_id] = session
@@ -106,15 +108,26 @@ class DeepgramSTTService:
         client = self._get_client()
         dg_connection = client.listen.websocket.v("1")
        
-        def on_message(result: LiveTranscriptionResponse, **kwargs):
+        def on_message(*args, **kwargs):
             """Handle transcription results."""
+            result = kwargs.get("result")
+            if result is None:
+                result = next((arg for arg in args if hasattr(arg, "channel")), None)
+            if result is None:
+                logger.debug(
+                    "Deepgram transcript callback without result session=%s args=%s kwargs=%s",
+                    session.session_id,
+                    len(args),
+                    list(kwargs.keys()),
+                )
+                return
             self._handle_transcript_result(session, result)
        
-        def on_error(error, **kwargs):
+        def on_error(error, *args, **kwargs):
             """Handle errors."""
             logger.error(f"Deepgram error in session {session.session_id}: {error}")
        
-        def on_close(**kwargs):
+        def on_close(*args, **kwargs):
             """Handle connection close."""
             logger.info(f"Deepgram connection closed for session {session.session_id}")
             session.is_active = False
@@ -181,6 +194,14 @@ class DeepgramSTTService:
         )
        
         if is_final:
+            logger.info(
+                "Deepgram final transcript received session=%s speaker_id=%s speaker=%s chars=%s confidence=%.3f",
+                session.session_id,
+                speaker_id,
+                speaker_type.value,
+                len(segment.text),
+                segment.confidence,
+            )
             session.transcript_segments.append(segment)
             self._emit_transcript_chunk(session, segment)
         else:
@@ -276,13 +297,39 @@ class DeepgramSTTService:
             role_hint=role,
         )
         session.sequence_counter += 1
+        logger.info(
+            "Deepgram transcript converted to chunk session=%s seq=%s speaker=%s chars=%s",
+            session.session_id,
+            chunk.sequence_no,
+            chunk.speaker,
+            len(chunk.text),
+        )
        
-        # Call the callback asynchronously
+        # Call the callback asynchronously. Deepgram invokes event handlers from
+        # its own worker thread, so coroutine callbacks must be scheduled onto
+        # the FastAPI/Zoom bot event loop captured when the STT session started.
         try:
-            if asyncio.iscoroutinefunction(session.on_transcript):
-                asyncio.create_task(session.on_transcript(chunk))
+            result = session.on_transcript(chunk)
+            if asyncio.iscoroutine(result):
+                if session.event_loop and session.event_loop.is_running():
+                    asyncio.run_coroutine_threadsafe(result, session.event_loop)
+                else:
+                    logger.error(
+                        "No running event loop available for transcript callback session=%s seq=%s",
+                        session.session_id,
+                        chunk.sequence_no,
+                    )
             else:
-                session.on_transcript(chunk)
+                logger.debug(
+                    "Transcript callback completed synchronously session=%s seq=%s",
+                    session.session_id,
+                    chunk.sequence_no,
+                )
+            logger.info(
+                "Deepgram transcript callback dispatched session=%s seq=%s",
+                session.session_id,
+                chunk.sequence_no,
+            )
         except Exception as e:
             logger.error(f"Error in transcript callback: {e}")
  
@@ -298,7 +345,10 @@ class DeepgramSTTService:
             await self._reconnect(session)
        
         try:
-            return bool(session.deepgram_connection.send(audio_data))
+            sent = bool(session.deepgram_connection.send(audio_data))
+            if sent:
+                logger.debug("Audio sent to Deepgram session=%s bytes=%s", session_id, len(audio_data))
+            return sent
         except Exception as e:
             logger.warning("Deepgram send failed for %s, reconnecting: %s", session_id, e)
             await self._reconnect(session)

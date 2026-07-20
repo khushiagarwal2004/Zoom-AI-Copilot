@@ -110,7 +110,7 @@ class ConnectionManager:
     async def connect(self, session_id: str, ws: WebSocket) -> None:
         await ws.accept()
         self._connections.setdefault(session_id, []).append(ws)
-        logger.debug(f"WebSocket connected for session {session_id}")
+        logger.info(f"Frontend WebSocket connected for session {session_id}")
  
     def disconnect(self, session_id: str, ws: WebSocket) -> None:
         conns = self._connections.get(session_id, [])
@@ -123,6 +123,11 @@ class ConnectionManager:
         for ws in list(self._connections.get(session_id, [])):
             try:
                 await ws.send_text(json.dumps(message, default=str))
+                logger.info(
+                    "Backend WebSocket event sent session=%s type=%s",
+                    session_id,
+                    message.get("type"),
+                )
             except Exception as e:
                 logger.warning(f"WebSocket send failed: {e}")
                 self.disconnect(session_id, ws)
@@ -157,8 +162,18 @@ async def publish_session_event(session_id: str, message: dict[str, Any]) -> Non
     store = await get_store()
     if isinstance(store, RedisSessionStore):
         await store.publish_update(session_id, message)
+        logger.info(
+            "Backend event published session=%s type=%s transport=redis",
+            session_id,
+            message.get("type"),
+        )
     else:
         await manager.broadcast(session_id, message)
+        logger.info(
+            "Backend event published session=%s type=%s transport=local",
+            session_id,
+            message.get("type"),
+        )
 
 
 async def persist_agent_output(output: AgentOutput) -> None:
@@ -203,6 +218,32 @@ async def persist_agent_output(output: AgentOutput) -> None:
             payload.get("summary"),
             priority=int(payload.get("interview_score", 0) or 0),
         )
+
+
+def build_fallback_question(state: InterviewState, chunk: TranscriptChunk) -> AgentOutput | None:
+    """Provide a local suggestion if the LLM question generator is unavailable."""
+    if state.suggested_next_question:
+        return None
+    if len(state.transcript) < 1:
+        return None
+
+    text = chunk.text.strip().lower()
+    if chunk.role == SpeakerRole.CANDIDATE or chunk.speaker == SpeakerRole.CANDIDATE.value:
+        question = "Can you walk me through one specific example from that experience?"
+    elif "introduce yourself" in text:
+        question = "What project or achievement best represents your recent work?"
+    else:
+        question = "Can you share more detail about your relevant experience for this role?"
+
+    return AgentOutput(
+        agent_name="question_gen",
+        session_id=chunk.session_id,
+        payload={
+            "next_question": question,
+            "source": "fallback",
+            "reason": "LLM question generator did not return an output",
+        },
+    )
  
  
 # =========================================================================
@@ -353,6 +394,13 @@ async def ingest_transcript(
        
         chunk.session_id = session_id
         chunk.role = chunk.role or SpeakerRole(chunk.speaker)
+        logger.info(
+            "Backend transcript endpoint received session=%s seq=%s speaker=%s chars=%s",
+            session_id,
+            chunk.sequence_no,
+            chunk.speaker,
+            len(chunk.text),
+        )
 
         speaker_manager = get_speaker_manager(session_id)
         if state.participants:
@@ -369,7 +417,10 @@ async def ingest_transcript(
         # Keep state in STREAMING once transcript starts flowing.
         if state.status not in {SessionStatus.STREAMING, SessionStatus.ENDED, SessionStatus.FAILED}:
             state = await store.update_session_state(session_id, SessionStatus.STREAMING)
-            await db.update_session_status(session_id, SessionStatus.STREAMING.value)
+            try:
+                await db.update_session_status(session_id, SessionStatus.STREAMING.value)
+            except Exception as db_err:
+                logger.warning(f"Session streaming status database update failed: {db_err}")
 
         # Persist transcript immediately before agent work.
         try:
@@ -381,11 +432,26 @@ async def ingest_transcript(
             session_id,
             {"type": "transcript", "chunk": chunk.model_dump(mode="json")},
         )
+        logger.info(
+            "Backend transcript event published session=%s seq=%s speaker=%s",
+            session_id,
+            chunk.sequence_no,
+            chunk.speaker,
+        )
 
         from graph.orchestrator import get_graph
 
         graph = get_graph()
         _, outputs = await graph.process_chunk(session_id, chunk, state)
+        if not any(output and output.agent_name == "question_gen" for output in outputs):
+            fallback_output = build_fallback_question(state, chunk)
+            if fallback_output:
+                outputs.append(fallback_output)
+                logger.info(
+                    "Using fallback suggested question session=%s seq=%s",
+                    session_id,
+                    chunk.sequence_no,
+                )
 
         for output in outputs:
             if output is None:
@@ -407,6 +473,12 @@ async def ingest_transcript(
                     "agent": output.agent_name,
                     "payload": output.payload,
                 },
+            )
+            logger.info(
+                "Backend agent event published session=%s type=%s agent=%s",
+                session_id,
+                event_type,
+                output.agent_name,
             )
 
         await publish_session_event(
@@ -801,8 +873,20 @@ async def bot_join_meeting(
         async def on_bot_transcript(session_id: str, chunk: TranscriptChunk):
             if session_id:
                 chunk.session_id = session_id
+                logger.info(
+                    "Bot transcript callback forwarding to backend transcript endpoint session=%s seq=%s speaker=%s chars=%s",
+                    session_id,
+                    chunk.sequence_no,
+                    chunk.speaker,
+                    len(chunk.text),
+                )
                 # Process through agents
                 await ingest_transcript(session_id, chunk, BackgroundTasks())
+                logger.info(
+                    "Bot transcript callback completed backend processing session=%s seq=%s",
+                    session_id,
+                    chunk.sequence_no,
+                )
        
         bot_service.set_transcript_callback(on_bot_transcript)
        
