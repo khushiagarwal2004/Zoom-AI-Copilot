@@ -1,18 +1,27 @@
 """
 LangGraph-based Orchestrator for Phase 2.
 
-Replaces the sequential orchestrator with a stateful graph that:
-- Runs agents in parallel where possible
-- Manages state transitions formally
-- Supports conditional edges and routing
-- Provides checkpointer for session persistence
+Per product scope: only two agents run.
+- question_gen  -> "Real-Time Interview Suggestions" (Agent 1)
+- reminder      -> "Mandatory Questions Tracker" (Agent 2). The fast,
+  non-LLM tick already happens synchronously in main.py via
+  mandatory_match.find_matching_mandatory_question(); this agent is the
+  periodic, LLM-judged semantic re-check for paraphrased/missed questions
+  (see its `covered_mandatory_questions` payload, applied in main.py).
+
+All other previously-planned agents (followup, notes, resume_verification,
+skill_scoring, knowledge_explainer, timeline, monitoring, recommendation)
+are intentionally not wired into the graph — out of scope for now.
+
+Both agents are independent of each other and read only from
+interview_state, so they run in parallel every chunk instead of chained.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Annotated, Any, Literal, Sequence, TypedDict
+from typing import Annotated, Any, Sequence, TypedDict
 
 from langgraph.graph import END, StateGraph
 from langgraph.checkpoint.memory import MemorySaver
@@ -79,28 +88,6 @@ async def question_gen_node(state: GraphState) -> dict:
         return {"errors": [f"question_gen: {e}"]}
 
 
-async def followup_node(state: GraphState) -> dict:
-    """Follow-up agent node."""
-    from agents import followup
-    try:
-        output = await asyncio.to_thread(followup.run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"followup error: {e}")
-        return {"errors": [f"followup: {e}"]}
-
-
-async def notes_node(state: GraphState) -> dict:
-    """Notes agent node."""
-    from agents import notes
-    try:
-        output = await asyncio.to_thread(notes.run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"notes error: {e}")
-        return {"errors": [f"notes: {e}"]}
-
-
 async def reminder_node(state: GraphState) -> dict:
     """Reminder agent node."""
     from agents.reminder import run as reminder_run
@@ -110,103 +97,6 @@ async def reminder_node(state: GraphState) -> dict:
     except Exception as e:
         logger.error(f"reminder error: {e}")
         return {"errors": [f"reminder: {e}"]}
-
-
-# =========================================================================
-# Agent Node Functions — slow / reasoning tier (run periodically or on ENDED)
-# =========================================================================
-
-async def resume_verification_node(state: GraphState) -> dict:
-    """Resume Verification agent node."""
-    from agents.resume_verification import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"resume_verification error: {e}")
-        return {"errors": [f"resume_verification: {e}"]}
-
-
-async def skill_scoring_node(state: GraphState) -> dict:
-    """Skill Scoring agent node."""
-    from agents.skill_scoring import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"skill_scoring error: {e}")
-        return {"errors": [f"skill_scoring: {e}"]}
-
-
-async def knowledge_explainer_node(state: GraphState) -> dict:
-    """Knowledge Explainer agent node."""
-    from agents.knowledge_explainer import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"knowledge_explainer error: {e}")
-        return {"errors": [f"knowledge_explainer: {e}"]}
-
-
-async def timeline_node(state: GraphState) -> dict:
-    """Timeline agent node."""
-    from agents.timeline import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"timeline error: {e}")
-        return {"errors": [f"timeline: {e}"]}
-
-
-async def monitoring_node(state: GraphState) -> dict:
-    """Monitoring agent node."""
-    from agents.monitoring import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"monitoring error: {e}")
-        return {"errors": [f"monitoring: {e}"]}
-
-
-async def recommendation_node(state: GraphState) -> dict:
-    """Recommendation agent node."""
-    from agents.recommendation import run
-    try:
-        output = await asyncio.to_thread(run, state["interview_state"])
-        return {"agent_outputs": [output]} if output else {}
-    except Exception as e:
-        logger.error(f"recommendation error: {e}")
-        return {"errors": [f"recommendation: {e}"]}
-
-
-# =========================================================================
-# Routing Functions
-# =========================================================================
-
-def should_run_reasoning_agents(state: GraphState) -> Literal["run", "skip"]:
-    """Run reasoning/slow agents periodically or when interview has ended."""
-    interview_state = state["interview_state"]
-
-    # Always run a full reasoning pass when the interview is over
-    if interview_state.status in {"ENDED", "FAILED", "completed"}:
-        return "run"
-
-    # Run every 3rd candidate response during the interview
-    candidate_responses = [
-        c for c in interview_state.transcript if c.speaker == "candidate"
-    ]
-    if (
-        len(candidate_responses) > 0
-        and len(candidate_responses) % 3 == 0
-        and interview_state.transcript
-        and interview_state.transcript[-1].speaker == "candidate"
-    ):
-        return "run"
-
-    return "skip"
 
 
 # =========================================================================
@@ -222,55 +112,27 @@ class InterviewGraph:
         self._checkpointer: Any = None
 
     def _build(self) -> StateGraph:
-        """Build and return the agent StateGraph."""
+        """Build and return the agent StateGraph.
+
+        Only two nodes: question_gen (Agent 1 - Real-Time Interview
+        Suggestions) and reminder (Agent 2 - Mandatory Questions Tracker).
+        Both are independent of each other (each only reads
+        interview_state), so they fan out from a no-op entry node and run
+        concurrently — suggestion latency is the slower of the two calls,
+        not their sum. Every other previously-planned agent is out of
+        scope per current product requirements.
+        """
         builder = StateGraph(GraphState)
 
-        # --- fast-tier nodes (run on every transcript chunk) ---
         builder.add_node("question_gen", question_gen_node)
-        builder.add_node("followup", followup_node)
-        builder.add_node("notes", notes_node)
         builder.add_node("reminder", reminder_node)
 
-        # --- slow/reasoning-tier nodes ---
-        builder.add_node("resume_verification", resume_verification_node)
-        builder.add_node("skill_scoring", skill_scoring_node)
-        builder.add_node("knowledge_explainer", knowledge_explainer_node)
-        builder.add_node("timeline", timeline_node)
-        builder.add_node("monitoring", monitoring_node)
-        builder.add_node("recommendation", recommendation_node)
-
-        # Fast-tier: question_gen, followup, notes, and reminder are all
-        # independent of each other (each only reads interview_state, none
-        # depends on another's output), so fan them out from a no-op entry
-        # node and run them concurrently. Previously they were chained
-        # question_gen -> followup -> notes -> reminder, which meant the
-        # user-visible suggestion latency was the SUM of all four LLM calls
-        # instead of the slowest single one.
         builder.add_node("fast_tier_start", lambda state: {})
         builder.set_entry_point("fast_tier_start")
 
-        for node in ("question_gen", "followup", "notes", "reminder"):
+        for node in ("question_gen", "reminder"):
             builder.add_edge("fast_tier_start", node)
-
-        # Conditional branch: once all four fast agents have joined back up,
-        # decide whether to also run the slow/reasoning tier.
-        for node in ("question_gen", "followup", "notes", "reminder"):
-            builder.add_conditional_edges(
-                node,
-                should_run_reasoning_agents,
-                {
-                    "run": "resume_verification",
-                    "skip": END,
-                },
-            )
-
-        # Slow-tier sequence
-        builder.add_edge("resume_verification", "skill_scoring")
-        builder.add_edge("skill_scoring", "knowledge_explainer")
-        builder.add_edge("knowledge_explainer", "timeline")
-        builder.add_edge("timeline", "monitoring")
-        builder.add_edge("monitoring", "recommendation")
-        builder.add_edge("recommendation", END)
+            builder.add_edge(node, END)
 
         self._builder = builder
         return builder

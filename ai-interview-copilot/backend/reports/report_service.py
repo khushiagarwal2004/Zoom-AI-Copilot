@@ -43,18 +43,44 @@ def _safe(d: dict, *keys: str, default: Any = "") -> Any:
 # Report builder
 # ---------------------------------------------------------------------------
 
-def build_report_payload(state: InterviewState, agent_outputs_by_name: dict[str, list[dict]]) -> dict[str, Any]:
-    """Construct the JSON payload for an interview report."""
-    candidate_turns = [c for c in state.transcript if c.speaker == "candidate"]
-    recruiter_turns = [c for c in state.transcript if c.speaker == "recruiter"]
+def _speaker_stats(transcript: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per-role turn counts and word counts for the report's speaker-stats
+    section. `transcript` is a list of plain dicts (either straight from
+    db.get_transcript, or TranscriptChunk.model_dump() as a fallback)."""
+    stats: dict[str, dict[str, int]] = {}
+    for chunk in transcript:
+        role = chunk.get("role") or chunk.get("speaker") or "unknown"
+        entry = stats.setdefault(role, {"turns": 0, "words": 0})
+        entry["turns"] += 1
+        entry["words"] += len((chunk.get("text") or "").split())
+    return stats
 
-    # Latest outputs from key agents
-    skill_scoring = (agent_outputs_by_name.get("skill_scoring") or [{}])[-1]
-    recommendation = (agent_outputs_by_name.get("recommendation") or [{}])[-1]
-    resume_verification = (agent_outputs_by_name.get("resume_verification") or [{}])[-1]
-    monitoring = (agent_outputs_by_name.get("monitoring") or [{}])[-1]
-    timeline_events = agent_outputs_by_name.get("timeline") or []
-    notes_outputs = agent_outputs_by_name.get("notes") or []
+
+def build_report_payload(
+    state: InterviewState,
+    agent_outputs_by_name: dict[str, list[dict]],
+    full_transcript: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Construct the JSON payload for an interview report.
+
+    `full_transcript` should be the entire session transcript pulled via
+    db.get_transcript(session_id, limit=None) — NOT state.transcript, which
+    is only the last 50 utterances (Redis rolling window / TRANSCRIPT_WINDOW).
+    Falls back to state.transcript if the DB pull came back empty (e.g. DB
+    unavailable), so a report can still be produced, just possibly truncated.
+    """
+    transcript = full_transcript if full_transcript else [c.model_dump() for c in state.transcript]
+
+    candidate_turns = [c for c in transcript if (c.get("role") or c.get("speaker")) == "candidate"]
+    recruiter_turns = [c for c in transcript if (c.get("role") or c.get("speaker")) == "recruiter"]
+
+    # Per product scope, only question_gen and reminder actually run (see
+    # graph/orchestrator.py). Pull their full history, not just skill_scoring
+    # / recommendation / resume_verification / monitoring / timeline, which
+    # never populate because those agents are intentionally not wired in.
+    question_gen_outputs = agent_outputs_by_name.get("question_gen") or []
+    reminder_outputs = agent_outputs_by_name.get("reminder") or []
+    latest_reminder = reminder_outputs[-1] if reminder_outputs else {}
 
     return {
         "session_id": state.session_id,
@@ -64,12 +90,30 @@ def build_report_payload(state: InterviewState, agent_outputs_by_name: dict[str,
         "candidate_response_count": len(candidate_turns),
         "recruiter_question_count": len(recruiter_turns),
         "questions_asked": state.asked_questions,
-        "skill_assessment": _safe(skill_scoring, default={}),
-        "recommendation": _safe(recommendation, default={}),
-        "resume_verification": _safe(resume_verification, default={}),
-        "monitoring_flags": _safe(monitoring, default={}),
-        "timeline_events": timeline_events,
-        "notes": notes_outputs,
+        "transcript": transcript,
+        "speaker_stats": _speaker_stats(transcript),
+        "participants": [p.model_dump() for p in state.participants],
+        "suggested_next_question": state.suggested_next_question,
+        "question_gen_history": [
+            {"next_question": o.get("next_question"), "reason": o.get("reason")}
+            for o in question_gen_outputs
+        ],
+        "followup_probes": state.followup_probes,
+        "notes": state.notes,
+        "reminders": {
+            "final_mandatory_remaining": _safe(latest_reminder, "mandatory_remaining", default=[]),
+            "final_time_status": _safe(latest_reminder, "time_status", default={}),
+            "history": [
+                {
+                    "reminders": o.get("reminders", []),
+                    "covered_mandatory_questions": o.get("covered_mandatory_questions", []),
+                    "mandatory_remaining": o.get("mandatory_remaining", []),
+                    "time_status": o.get("time_status", {}),
+                    "timestamp": o.get("timestamp"),
+                }
+                for o in reminder_outputs
+            ],
+        },
         "context": {
             "has_job_description": bool(state.context.job_description),
             "has_resume": bool(state.context.resume_text),
@@ -100,6 +144,53 @@ def build_report_markdown(payload: dict[str, Any]) -> str:
         lines.append("## Questions Asked\n")
         for q in payload["questions_asked"]:
             lines.append(f"- {q}")
+        lines.append("")
+
+    # Speaker stats
+    speaker_stats = payload.get("speaker_stats") or {}
+    if speaker_stats:
+        lines.append("## Speaker Stats\n")
+        lines.append("| Speaker | Turns | Words |")
+        lines.append("|---------|-------|-------|")
+        for role, s in speaker_stats.items():
+            lines.append(f"| {role} | {s.get('turns', 0)} | {s.get('words', 0)} |")
+        lines.append("")
+
+    # Participants
+    participants = payload.get("participants") or []
+    if participants:
+        lines.append("## Participants\n")
+        for p in participants:
+            name = p.get("name") or "(unknown)"
+            role = p.get("role", "unknown")
+            lines.append(f"- **{name}** — {role}")
+        lines.append("")
+
+    # Mandatory questions remaining (from the reminder agent's final pass)
+    reminders = payload.get("reminders") or {}
+    remaining = reminders.get("final_mandatory_remaining") or []
+    if remaining:
+        lines.append("## Mandatory Questions Not Covered\n")
+        for q in remaining:
+            lines.append(f"- ⚠ {q}")
+        lines.append("")
+
+    # Suggested-question history from the question_gen agent
+    qg_history = payload.get("question_gen_history") or []
+    if qg_history:
+        lines.append("## Suggested Questions During Interview\n")
+        for entry in qg_history:
+            q = entry.get("next_question")
+            if q:
+                lines.append(f"- {q}")
+        lines.append("")
+
+    # Follow-up probes
+    probes = payload.get("followup_probes") or []
+    if probes:
+        lines.append("## Follow-up Probes\n")
+        for probe in probes:
+            lines.append(f"- {probe}")
         lines.append("")
 
     # Recommendation
@@ -229,7 +320,15 @@ async def generate_and_store_report(session_id: str) -> dict[str, Any]:
         from models import InterviewState
         state = InterviewState(session_id=session_id, status="ENDED")
 
-    # ---- 2. Load all agent outputs from DB ------------------------------
+    # ---- 2. Load the full transcript from DB (not the 50-item Redis window,
+    #         which is all `state.transcript` above would give us) ---------
+    try:
+        full_transcript = await db.get_transcript(session_id, limit=None)
+    except Exception as e:
+        logger.warning(f"[{session_id}] Failed to load full transcript from DB, falling back to in-memory window: {e}")
+        full_transcript = []
+
+    # ---- 3. Load all agent outputs from DB ------------------------------
     raw_outputs = await db.get_agent_outputs(session_id)
 
     # Group by agent name, keeping only the payload dict
@@ -243,15 +342,15 @@ async def generate_and_store_report(session_id: str) -> dict[str, Any]:
             payload = {}
         outputs_by_name.setdefault(name, []).append(payload)
 
-    # ---- 3. Build report -------------------------------------------------
-    json_payload = build_report_payload(state, outputs_by_name)
+    # ---- 4. Build report -------------------------------------------------
+    json_payload = build_report_payload(state, outputs_by_name, full_transcript)
     markdown = build_report_markdown(json_payload)
 
-    # ---- 4. Persist report -----------------------------------------------
+    # ---- 5. Persist report -----------------------------------------------
     await db.store_report(session_id, json_payload, markdown)
     logger.info(f"[{session_id}] Report stored in DB")
 
-    # ---- 5. Persist structured data from latest agent outputs ------------
+    # ---- 6. Persist structured data from latest agent outputs ------------
 
     # Skill scores
     skill_data = (outputs_by_name.get("skill_scoring") or [{}])[-1]

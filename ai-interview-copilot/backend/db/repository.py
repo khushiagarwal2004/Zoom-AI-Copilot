@@ -234,20 +234,41 @@ class DatabaseRepository:
             return dict(row)
 
     async def get_transcript(
-        self, session_id: str, limit: int = 50
+        self, session_id: str, limit: int | None = 50
     ) -> list[dict[str, Any]]:
-        """Get transcript chunks for a session, most recent first."""
+        """Get transcript chunks for a session, most recent first.
+
+        Pass limit=None to fetch the entire transcript (e.g. for the final
+        report / JSON export) instead of the last 50 rows — the previous
+        hardcoded default silently dropped everything before the last 50
+        utterances for any interview longer than that.
+        """
         async with await self._get_connection() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, session_id, speaker, text, sequence_no, created_at
-                FROM transcript_chunks
-                WHERE session_id = $1
-                ORDER BY sequence_no DESC LIMIT $2
-                """,
-                session_id,
-                limit,
-            )
+            if limit is None:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, session_id, speaker, speaker_id, speaker_name, role,
+                           text, sequence_no, start_seconds, end_seconds, confidence,
+                           source, created_at
+                    FROM transcript_chunks
+                    WHERE session_id = $1
+                    ORDER BY sequence_no DESC
+                    """,
+                    session_id,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, session_id, speaker, speaker_id, speaker_name, role,
+                           text, sequence_no, start_seconds, end_seconds, confidence,
+                           source, created_at
+                    FROM transcript_chunks
+                    WHERE session_id = $1
+                    ORDER BY sequence_no DESC LIMIT $2
+                    """,
+                    session_id,
+                    limit,
+                )
             # Return in chronological order
             return list(reversed([dict(row) for row in rows]))
 

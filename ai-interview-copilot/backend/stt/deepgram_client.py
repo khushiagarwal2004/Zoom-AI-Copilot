@@ -65,6 +65,18 @@ class STTSession:
     should_be_active: bool = False
     keepalive_task: Optional[asyncio.Task] = None
     reconnect_attempts: int = 0
+    # The asyncio event loop that started this session. The Deepgram SDK's
+    # websocket client (listen.websocket.v("1")) delivers on_message/on_error/
+    # on_close callbacks from its OWN background thread, not from this loop.
+    # asyncio.create_task() only works when called from within a running
+    # loop in the CURRENT thread, so calling it from that callback thread
+    # raises "RuntimeError: no running event loop" — silently swallowed by
+    # the try/except in _emit_transcript_chunk, meaning on_transcript (and
+    # everything downstream: transcript_segments count, overlay updates,
+    # suggestions, mandatory-question ticks) never actually ran. We stash
+    # the loop here so the callback thread can hand the coroutine back to
+    # it via run_coroutine_threadsafe instead.
+    event_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
 class DeepgramSTTService:
@@ -94,11 +106,12 @@ class DeepgramSTTService:
     ) -> STTSession:
         """Start a new STT session for streaming transcription."""
         client = self._get_client()
-        
+
         session = STTSession(
             session_id=session_id,
             on_transcript=on_transcript,
             should_be_active=True,
+            event_loop=asyncio.get_running_loop(),
         )
         
         # Create live transcription connection
@@ -123,7 +136,14 @@ class DeepgramSTTService:
             logger.info(f"Deepgram connection closed for session {session_id}")
             session.is_active = False
             if session.should_be_active:
-                asyncio.create_task(self._reconnect_deepgram(session))
+                # Fires from the SDK's background thread, same as on_message —
+                # create_task() would raise "no running event loop" here too.
+                if session.event_loop is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._reconnect_deepgram(session), session.event_loop
+                    )
+                else:
+                    logger.error(f"No event loop captured; cannot reconnect session {session_id}")
         
         # Register event handlers
         dg_connection.on(LiveTranscriptionEvents.Transcript, on_message)
@@ -216,7 +236,12 @@ class DeepgramSTTService:
                     logger.info(f"Deepgram connection closed for session {session.session_id}")
                     session.is_active = False
                     if session.should_be_active:
-                        asyncio.create_task(self._reconnect_deepgram(session))
+                        if session.event_loop is not None:
+                            asyncio.run_coroutine_threadsafe(
+                                self._reconnect_deepgram(session), session.event_loop
+                            )
+                        else:
+                            logger.error(f"No event loop captured; cannot reconnect session {session.session_id}")
                 
                 dg_connection.on(LiveTranscriptionEvents.Transcript, on_message)
                 dg_connection.on(LiveTranscriptionEvents.Error, on_error)
@@ -278,12 +303,21 @@ class DeepgramSTTService:
             if speakers:
                 speaker_id = max(set(speakers), key=speakers.count)
         
-        speaker_type = self._identify_speaker(session, speaker_id, alternative.transcript)
-        
+        # NOTE: role identification is intentionally NOT done here anymore.
+        # speaker_manager.normalize_chunk() (called from _emit_transcript_chunk
+        # below, via get_speaker_manager(session_id)) is the single source of
+        # truth for diarization-id -> role mapping: it accumulates keyword
+        # evidence across multiple utterances before locking a guess, and it's
+        # also what the recruiter's manual "Tag as Recruiter/Candidate" button
+        # in the overlay writes into. A second, independent keyword guesser
+        # here used to run first and get silently overwritten by
+        # normalize_chunk every single time — dead code that also risked
+        # diverging from the real mapping. Leave speaker_type as UNKNOWN here;
+        # normalize_chunk fills in the real role a few lines downstream.
         segment = TranscriptSegment(
             text=alternative.transcript,
             speaker=speaker_id,
-            speaker_type=speaker_type,
+            speaker_type=SpeakerType.UNKNOWN,
             start=result.start if hasattr(result, 'start') else 0.0,
             end=(result.start + result.duration) if hasattr(result, 'duration') and result.duration else (result.start + 1.0),
             confidence=alternative.confidence or 0.0,
@@ -295,56 +329,6 @@ class DeepgramSTTService:
             self._emit_transcript_chunk(session, segment)
         else:
             logger.debug(f"Interim transcript: {segment.text}")
-
-    def _identify_speaker(
-        self, session: STTSession, speaker_id: int, text: str
-    ) -> SpeakerType:
-        """Identify if speaker is candidate or recruiter."""
-        if speaker_id in session.speaker_mapping:
-            return session.speaker_mapping[speaker_id]
-        
-        # Heuristics for speaker identification
-        text_lower = text.lower()
-        
-        recruiter_patterns = [
-            "can you tell me",
-            "tell me about",
-            "what is your",
-            "how did you",
-            "why did you",
-            "describe a time",
-            "walk me through",
-            "do you have",
-            "have you ever",
-            "what are your",
-        ]
-        
-        candidate_patterns = [
-            "i have",
-            "i was",
-            "i worked",
-            "in my previous",
-            "at my company",
-            "i led",
-            "i managed",
-            "my experience",
-            "i believe",
-            "i think",
-        ]
-        
-        recruiter_score = sum(1 for p in recruiter_patterns if p in text_lower)
-        candidate_score = sum(1 for p in candidate_patterns if p in text_lower)
-        
-        if recruiter_score > candidate_score:
-            speaker_type = SpeakerType.RECRUITER
-        elif candidate_score > recruiter_score:
-            speaker_type = SpeakerType.CANDIDATE
-        else:
-            speaker_type = SpeakerType.UNKNOWN
-        
-        session.speaker_mapping[speaker_id] = speaker_type
-        logger.debug(f"Mapped speaker {speaker_id} to {speaker_type}")
-        return speaker_type
 
     def _emit_transcript_chunk(
         self, session: STTSession, segment: TranscriptSegment
@@ -370,7 +354,20 @@ class DeepgramSTTService:
                 diarization_id=segment.speaker,
             )
             if asyncio.iscoroutinefunction(session.on_transcript):
-                asyncio.create_task(session.on_transcript(chunk))
+                if session.event_loop is None:
+                    logger.error(
+                        f"[{session.session_id}] No event loop captured for STT "
+                        "session — dropping transcript chunk."
+                    )
+                else:
+                    # This callback runs on the Deepgram SDK's own background
+                    # thread, not on the asyncio loop. create_task() would
+                    # raise "no running event loop" here and get swallowed
+                    # below, silently dropping every transcript. Hand the
+                    # coroutine back to the real loop instead.
+                    asyncio.run_coroutine_threadsafe(
+                        session.on_transcript(chunk), session.event_loop
+                    )
             else:
                 session.on_transcript(chunk)
         except Exception as e:

@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Request
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 import config
@@ -293,25 +293,48 @@ async def stats() -> dict:
 # Session Endpoints
 # =========================================================================
 
+async def _persist_new_session_to_db(
+    state: InterviewState,
+    meeting_id: str | None = None,
+    meeting_uuid: str | None = None,
+) -> None:
+    """Create the matching Postgres `sessions` row for a Redis-created session.
+
+    CRITICAL: every code path that calls `store.create_session(...)` (Redis)
+    MUST also call this, or the session_id never exists in Postgres and every
+    later write that has a foreign key on sessions.session_id — transcript
+    persistence, agent_output logging, and the final report — fails silently
+    (transcript/agent logging) or loudly (report generation, which is not
+    wrapped in a try/except). This was previously missing from /bot/join and
+    both /zoom/rtms paths, which only ever called store.create_session().
+    """
+    try:
+        await db.create_session(
+            session_id=state.session_id,
+            job_description=state.context.job_description,
+            resume_text=state.context.resume_text,
+            mandatory_hr_questions=state.context.mandatory_hr_questions,
+            company_guidelines=state.context.company_guidelines,
+            meeting_id=meeting_id,
+            meeting_uuid=meeting_uuid,
+        )
+    except Exception as e:
+        logger.warning(
+            f"[{state.session_id}] Database session row creation failed, "
+            f"using Redis only (transcript/agent-output/report persistence "
+            f"will not work for this session): {e}"
+        )
+
+
 @app.post("/sessions")
 async def create_session(context: InterviewContext) -> InterviewState:
     """Create a new interview session."""
     try:
         store = await get_store()
         state = await store.create_session(context)
-        
-        # Persist to database with the same session_id
-        try:
-            await db.create_session(
-                session_id=state.session_id,
-                job_description=context.job_description,
-                resume_text=context.resume_text,
-                mandatory_hr_questions=context.mandatory_hr_questions,
-                company_guidelines=context.company_guidelines,
-            )
-        except Exception as e:
-            logger.warning(f"Database save failed, using Redis only: {e}")
-        
+
+        await _persist_new_session_to_db(state)
+
         logger.info(f"Created session {state.session_id}")
         return state
         
@@ -343,6 +366,18 @@ async def end_session(session_id: str, background_tasks: BackgroundTasks) -> dic
         # Mark session as ENDED in Redis state
         store = await get_store()
         state = await store.get(session_id)
+
+        # Idempotency guard: if this session was already ended, don't repeat
+        # the final agent run / report generation / export. The bot-leave
+        # flow and an explicit client DELETE can both land here for the same
+        # session_id within the same second, and re-running report
+        # generation against an already-cleaned-up state is what produced
+        # the "State not found in store; building minimal state" + FK
+        # traceback seen in production logs.
+        if state is not None and state.status in ("ENDED", "FAILED"):
+            logger.info(f"Session {session_id} already ended; ignoring duplicate end_session call")
+            return {"status": state.status, "session_id": session_id}
+
         if state is not None:
             try:
                 await store.update_session_status(session_id, "ENDED")
@@ -691,8 +726,15 @@ async def start_stt(session_id: str) -> dict:
 
 
 @app.post("/sessions/{session_id}/stt/audio")
-async def send_audio(session_id: str, audio_data: bytes) -> dict:
-    """Send audio data for STT processing."""
+async def send_audio(session_id: str, audio_data: bytes = Body(...)) -> dict:
+    """Send audio data for STT processing.
+
+    NOTE: `audio_data: bytes` MUST be marked `Body(...)`. Without it, FastAPI
+    resolves a bare `bytes` parameter as a query parameter instead of the
+    raw request body — so audio chunks sent by the client were silently
+    misrouted and never reached Deepgram, which was the root cause of
+    "audio reaches the backend but no transcript is ever produced."
+    """
     try:
         from stt.deepgram_client import get_stt_service
         stt = get_stt_service()
@@ -783,7 +825,8 @@ async def zoom_rtms(request: Request) -> dict:
         # Create interview session for this meeting
         store = await get_store()
         state = await store.create_session()
-        
+        await _persist_new_session_to_db(state, meeting_uuid=meeting_uuid)
+
         # Start RTMS session
         rtms = get_rtms_handler()
         config = RTMSConfig(
@@ -899,7 +942,10 @@ async def start_zoom_rtms(
         # Create interview session
         store = await get_store()
         state = await store.create_session()
-        
+        await _persist_new_session_to_db(
+            state, meeting_id=meeting_id, meeting_uuid=meeting.get("uuid", meeting_id)
+        )
+
         # Start RTMS
         rtms = get_rtms_handler()
         config = RTMSConfig(
@@ -957,7 +1003,13 @@ async def bot_join_meeting(
         # Create an interview session for this meeting
         store = await get_store()
         interview_state = await store.create_session(context or InterviewContext())
-        
+
+        # Persist the matching Postgres row — without this, transcript
+        # persistence, agent-output logging, and final report generation
+        # all fail (the report fails loudly with a foreign-key violation;
+        # this was the root cause of past "Report generation failed" errors).
+        await _persist_new_session_to_db(interview_state, meeting_id=meeting_id)
+
         # Get bot service and set transcript callback
         bot_service = get_bot_service()
         
