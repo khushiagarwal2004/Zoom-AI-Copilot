@@ -1,15 +1,3 @@
-2026/07/20-21:05:41.426 86f0 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Local Storage\leveldb/MANIFEST-000001
-2026/07/20-21:05:41.434 86f0 Recovering log #16
-2026/07/20-21:05:41.435 86f0 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Local Storage\leveldb/000016.log 
-2026/07/20-21:08:42.685 809c Level-0 table #20: started
-2026/07/20-21:08:42.697 809c Level-0 table #20: 23864 bytes OK
-2026/07/20-21:08:42.700 809c Delete type=0 #16
-2026/07/20-21:08:42.702 809c Compacting 4@0 + 1@1 files
-2026/07/20-21:08:42.712 809c Generated table #21@0: 98 keys, 33144 bytes
-2026/07/20-21:08:42.713 809c Compacted 4@0 + 1@1 files => 33144 bytes
-2026/07/20-21:08:42.714 809c compacted to: files[ 0 1 1 0 0 0 0 ]
-2026/07/20-21:08:42.715 809c Delete type=2 #8
-2026/07/20-21:08:42.715 809c Delete type=2 #11
-2026/07/20-21:08:42.715 809c Delete type=2 #13
-2026/07/20-21:08:42.715 809c Delete type=2 #17
-2026/07/20-21:08:42.715 809c Delete type=2 #20
+2026/07/21-16:29:26.630 4a48 Reusing MANIFEST C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Local Storage\leveldb/MANIFEST-000001
+2026/07/21-16:29:26.636 4a48 Recovering log #19
+2026/07/21-16:29:26.636 4a48 Reusing old log C:\New folder\Zoom-AI-Copilot\Zoom-AI-Copilot\ai-interview-copilot\backend\.playwright\zoom-bot\Default\Local Storage\leveldb/000019.log 
