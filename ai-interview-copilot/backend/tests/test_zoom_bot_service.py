@@ -183,6 +183,17 @@ class ZoomBotServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(page.goto_calls, [])
 
+    def test_has_real_bot_credentials_rejects_placeholders(self):
+        self.assertFalse(
+            ZoomBotService(make_config(bot_email="bot@example.com", bot_password="secret"))._has_real_bot_credentials()
+        )
+        self.assertFalse(
+            ZoomBotService(make_config(bot_email="real-user@company.com", bot_password="changeme"))._has_real_bot_credentials()
+        )
+        self.assertTrue(
+            ZoomBotService(make_config(bot_email="real-user@company.com", bot_password="not-a-placeholder"))._has_real_bot_credentials()
+        )
+
     async def test_fill_first_available_uses_first_matching_selector(self):
         service = ZoomBotService(make_config())
         page = FakePage()

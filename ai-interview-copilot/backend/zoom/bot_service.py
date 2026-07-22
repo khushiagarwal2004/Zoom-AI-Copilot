@@ -30,6 +30,14 @@ from models import Participant, SpeakerRole
 logger = logging.getLogger(__name__)
  
  
+class ZoomJoinBlockedError(RuntimeError):
+    """Raised when Zoom shows a non-joinable page state."""
+
+    def __init__(self, state: str):
+        self.state = state
+        super().__init__(f"Zoom join blocked by page state: {state}")
+
+
 @dataclass
 class BotSession:
     """Active bot session."""
@@ -186,23 +194,48 @@ class ZoomBotService:
                 route_errors: list[str] = []
                 for route_index, join_url in enumerate(join_urls, start=1):
                     try:
-                        logger.info(
-                            "Zoom bot attempt %s/%s route %s/%s: %s",
-                            attempt,
-                            self._config.max_join_retries if self._config else 3,
-                            route_index,
-                            len(join_urls),
-                            self._redact_url(join_url),
-                        )
-                        logger.info("[ZOOM STEP] Page loading: %s", self._redact_url(join_url))
-                        await page.goto(join_url, wait_until="domcontentloaded", timeout=30000)
-                        logger.info("[ZOOM STEP] Page loaded: %s", self._redact_url(page.url))
-                        await self._save_debug_step(page, session_id, "02_zoom_loaded")
-                        if not await self._handle_join_flow(page, bot_name, meeting_password, session_id=session_id):
-                            raise RuntimeError("Zoom join flow timed out before meeting UI was detected")
-                        await self._verify_joined(page, bot_name, session_id=session_id)
-                        joined = True
-                        break
+                        route_signin_retried = False
+                        while True:
+                            try:
+                                logger.info(
+                                    "Zoom bot attempt %s/%s route %s/%s: %s",
+                                    attempt,
+                                    self._config.max_join_retries if self._config else 3,
+                                    route_index,
+                                    len(join_urls),
+                                    self._redact_url(join_url),
+                                )
+                                logger.info("[ZOOM STEP] Page loading: %s", self._redact_url(join_url))
+                                await page.goto(join_url, wait_until="domcontentloaded", timeout=30000)
+                                logger.info("[ZOOM STEP] Page loaded: %s", self._redact_url(page.url))
+                                await self._save_debug_step(page, session_id, "02_zoom_loaded")
+                                if not await self._handle_join_flow(page, bot_name, meeting_password, session_id=session_id):
+                                    raise RuntimeError("Zoom join flow timed out before meeting UI was detected")
+                                await self._verify_joined(page, bot_name, session_id=session_id)
+                                joined = True
+                                break
+                            except ZoomJoinBlockedError as block_error:
+                                if (
+                                    block_error.state in {"captcha", "signin_required"}
+                                    and not route_signin_retried
+                                    and self._has_real_bot_credentials()
+                                ):
+                                    logger.info(
+                                        "Zoom requires signed-in human verification state=%s; signing in bot account and retrying route",
+                                        block_error.state,
+                                    )
+                                    await self._ensure_logged_in(page, force=True)
+                                    route_signin_retried = True
+                                    continue
+                                if block_error.state in {"captcha", "signin_required"} and not self._has_real_bot_credentials():
+                                    raise RuntimeError(
+                                        "Zoom is blocking guest web-client automation and requires sign-in. "
+                                        "Configure a real dedicated Zoom account with BOT_EMAIL/BOT_PASSWORD "
+                                        "and set BOT_LOGIN_REQUIRED=true, then sign in once if Zoom asks for MFA."
+                                    ) from block_error
+                                raise
+                        if joined:
+                            break
                     except Exception as route_error:
                         route_errors.append(f"{self._redact_url(join_url)} -> {route_error}")
                         logger.exception(
@@ -321,18 +354,18 @@ class ZoomBotService:
             ),
         )
 
-    async def _ensure_logged_in(self, page) -> None:
+    async def _ensure_logged_in(self, page, force: bool = False) -> None:
         """Optionally log into Zoom once; persistent context keeps the session."""
-        if not self._config or not self._config.login_required:
+        if not self._config or (not force and not self._config.login_required):
             logger.info("Zoom bot login not required; joining as web guest")
             return
-        if not self._config.bot_email or not self._config.bot_password:
-            logger.info("BOT_EMAIL/BOT_PASSWORD not fully configured; joining as web guest")
+        if not self._has_real_bot_credentials():
+            logger.info("BOT_EMAIL/BOT_PASSWORD are not configured with a real Zoom bot account; joining as web guest")
             return
 
         await page.goto("https://zoom.us/profile", wait_until="domcontentloaded", timeout=30000)
         if "signin" not in page.url and "login" not in page.url:
-            logger.debug("Zoom persistent session already authenticated")
+            logger.info("Zoom persistent session already authenticated")
             return
 
         await page.goto("https://zoom.us/signin", wait_until="domcontentloaded", timeout=30000)
@@ -345,6 +378,19 @@ class ZoomBotService:
         await page.wait_for_load_state("domcontentloaded", timeout=30000)
         if "signin" in page.url or "login" in page.url:
             raise RuntimeError("Zoom bot login did not complete; check BOT_EMAIL/BOT_PASSWORD or MFA settings")
+
+    def _has_real_bot_credentials(self) -> bool:
+        if not self._config:
+            return False
+        email = (self._config.bot_email or "").strip().lower()
+        password = (self._config.bot_password or "").strip()
+        if not email or not password:
+            return False
+        placeholder_domains = ("@example.com", "@example.org", "@example.net")
+        if any(email.endswith(domain) for domain in placeholder_domains):
+            return False
+        placeholder_passwords = {"password", "secret", "changeme", "your_password", "bot_password"}
+        return password.lower() not in placeholder_passwords
 
     @staticmethod
     def _build_join_url(meeting_id: str, password: Optional[str]) -> str:
@@ -454,7 +500,7 @@ class ZoomBotService:
             blocking_state = await self._detect_blocking_state(page)
             if blocking_state:
                 await self._log_page_snapshot(page, f"blocked-{blocking_state}")
-                raise RuntimeError(f"Zoom join blocked by page state: {blocking_state}")
+                raise ZoomJoinBlockedError(blocking_state)
             for selector in joined_selectors:
                 if await self._query_selector_in_page_or_frames(page, selector):
                     logger.info("[ZOOM STEP] Waiting room or meeting detected")
@@ -470,7 +516,7 @@ class ZoomBotService:
             for selector in blocking_selectors:
                 if await self._query_selector_in_page_or_frames(page, selector):
                     await self._log_page_snapshot(page, f"blocked-{selector}")
-                    raise RuntimeError(f"Zoom join blocked by page state: {selector}")
+                    raise ZoomJoinBlockedError(selector)
 
             if await self._fill_first_available(page, name_selectors, display_name, timeout=selector_timeout_ms):
                 logger.info("[ZOOM STEP] Name filled")
@@ -922,7 +968,7 @@ class ZoomBotService:
             blocking_state = await self._detect_blocking_state(page)
             if blocking_state:
                 await self._log_page_snapshot(page, f"verify-failed-{blocking_state}")
-                raise RuntimeError(f"Zoom join failed: {blocking_state}")
+                raise ZoomJoinBlockedError(blocking_state)
             for selector in failure_selectors:
                 if await self._query_selector_in_page_or_frames(page, selector):
                     await self._log_page_snapshot(page, f"verify-failed-{selector}")
