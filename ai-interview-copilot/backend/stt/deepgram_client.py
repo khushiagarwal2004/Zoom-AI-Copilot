@@ -212,12 +212,27 @@ class DeepgramSTTService:
         self, session: STTSession, speaker_id: int, text: str
     ) -> SpeakerType:
         """Identify if speaker is candidate or recruiter."""
-        # Check if we've already mapped this speaker
-        if speaker_id in session.speaker_mapping:
-            return session.speaker_mapping[speaker_id]
-       
         # Heuristics for speaker identification
         text_lower = text.lower()
+        looks_like_question = "?" in text_lower or text_lower.strip().startswith(
+            (
+                "can you ",
+                "could you ",
+                "would you ",
+                "what ",
+                "when ",
+                "where ",
+                "why ",
+                "how ",
+                "do you ",
+                "did you ",
+                "are you ",
+                "have you ",
+                "tell me ",
+                "walk me ",
+                "describe ",
+            )
+        )
        
         # Recruiter typically asks questions
         recruiter_patterns = [
@@ -249,6 +264,18 @@ class DeepgramSTTService:
        
         recruiter_score = sum(1 for p in recruiter_patterns if p in text_lower)
         candidate_score = sum(1 for p in candidate_patterns if p in text_lower)
+        if looks_like_question:
+            recruiter_score += 2
+
+        if speaker_id in session.speaker_mapping:
+            current = session.speaker_mapping[speaker_id]
+            if recruiter_score >= candidate_score + 1 and current != SpeakerType.RECRUITER:
+                session.speaker_mapping[speaker_id] = SpeakerType.RECRUITER
+                logger.info("Remapped Deepgram speaker %s to recruiter from speech cues", speaker_id)
+            elif candidate_score >= recruiter_score + 1 and current != SpeakerType.CANDIDATE:
+                session.speaker_mapping[speaker_id] = SpeakerType.CANDIDATE
+                logger.info("Remapped Deepgram speaker %s to candidate from speech cues", speaker_id)
+            return session.speaker_mapping[speaker_id]
        
         # Determine speaker type. If language heuristics are inconclusive,
         # default the first detected human speaker to recruiter and the next

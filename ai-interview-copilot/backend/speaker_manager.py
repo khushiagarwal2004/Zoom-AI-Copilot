@@ -18,6 +18,7 @@ class SpeakerManager:
     session_id: str
     participants: dict[str, Participant] = field(default_factory=dict)
     source_speaker_map: dict[str, str] = field(default_factory=dict)
+    role_source_map: dict[SpeakerRole, str] = field(default_factory=dict)
 
     def register_participants(self, participants: list[Participant]) -> None:
         for participant in participants:
@@ -54,9 +55,21 @@ class SpeakerManager:
             if role_hint and participant.role == SpeakerRole.UNKNOWN and role_hint != SpeakerRole.UNKNOWN:
                 participant.role = role_hint
                 participant.display_name = name_hint or role_hint.value.title()
+            elif (
+                role_hint
+                and role_hint in {SpeakerRole.RECRUITER, SpeakerRole.CANDIDATE}
+                and participant.role != role_hint
+                and self.role_source_map.get(role_hint) in {None, source_key}
+            ):
+                if participant.role in self.role_source_map:
+                    self.role_source_map.pop(participant.role, None)
+                participant.role = role_hint
+                participant.display_name = name_hint or role_hint.value.title()
+                self.role_source_map[role_hint] = source_key
+                logger.info("Remapped source speaker %s to %s", source_key, role_hint.value)
             return participant
 
-        role = role_hint or self._infer_role_from_name(name_hint) or SpeakerRole.UNKNOWN
+        role = self._resolve_role(source_key, role_hint, name_hint)
         participant_id = f"{role.value}-{source_key}"
         participant = self.register_participant(
             participant_id=participant_id,
@@ -65,6 +78,8 @@ class SpeakerManager:
             metadata={"source_speaker_id": source_key},
         )
         self.source_speaker_map[source_key] = participant_id
+        if role in {SpeakerRole.RECRUITER, SpeakerRole.CANDIDATE}:
+            self.role_source_map.setdefault(role, source_key)
         logger.info(
             "Mapped source speaker %s to %s (%s)",
             source_key,
@@ -72,6 +87,31 @@ class SpeakerManager:
             participant.role.value,
         )
         return participant
+
+    def _resolve_role(
+        self,
+        source_key: str,
+        role_hint: SpeakerRole | None,
+        name_hint: str | None,
+    ) -> SpeakerRole:
+        inferred = self._infer_role_from_name(name_hint)
+        if inferred and inferred != SpeakerRole.UNKNOWN:
+            return inferred
+        if role_hint and role_hint != SpeakerRole.UNKNOWN:
+            existing_source = self.role_source_map.get(role_hint)
+            if existing_source is None or existing_source == source_key:
+                return role_hint
+
+        assigned_roles = {
+            participant.role
+            for participant in self.participants.values()
+            if participant.role in {SpeakerRole.RECRUITER, SpeakerRole.CANDIDATE}
+        }
+        if SpeakerRole.RECRUITER not in assigned_roles:
+            return SpeakerRole.RECRUITER
+        if SpeakerRole.CANDIDATE not in assigned_roles:
+            return SpeakerRole.CANDIDATE
+        return SpeakerRole.CANDIDATE
 
     def normalize_chunk(
         self,

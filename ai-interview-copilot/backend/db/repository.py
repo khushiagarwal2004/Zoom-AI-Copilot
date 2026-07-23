@@ -44,6 +44,49 @@ class DatabaseRepository:
             command_timeout=60,
         )
         logger.info("Database connection pool created")
+        await self._ensure_schema()
+
+    async def _ensure_schema(self) -> None:
+        """Apply small idempotent migrations needed by existing local databases."""
+        async with await self._get_connection() as conn:
+            await conn.execute(
+                """
+                ALTER TABLE participants
+                    ADD COLUMN IF NOT EXISTS display_name TEXT,
+                    ADD COLUMN IF NOT EXISTS zoom_user_id TEXT;
+
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'participants'
+                          AND column_name = 'name'
+                    ) THEN
+                        EXECUTE 'UPDATE participants
+                                 SET display_name = COALESCE(display_name, name, participant_id, ''Unknown'')
+                                 WHERE display_name IS NULL';
+                    ELSE
+                        UPDATE participants
+                        SET display_name = COALESCE(display_name, participant_id, 'Unknown')
+                        WHERE display_name IS NULL;
+                    END IF;
+                END $$;
+
+                ALTER TABLE transcript_chunks
+                    ADD COLUMN IF NOT EXISTS is_final BOOLEAN DEFAULT TRUE;
+
+                CREATE TABLE IF NOT EXISTS reports (
+                    id SERIAL PRIMARY KEY,
+                    session_id VARCHAR(36) NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    json_report JSONB NOT NULL,
+                    markdown_report TEXT NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    UNIQUE(session_id)
+                );
+                """
+            )
+        logger.info("Database schema verified")
 
     async def close(self) -> None:
         """Close the connection pool."""
@@ -461,21 +504,25 @@ class DatabaseRepository:
     ) -> None:
         """Store or replace the final interview report."""
         async with await self._get_connection() as conn:
-            await conn.execute(
-                """
-                INSERT INTO reports (session_id, json_report, markdown_report, created_at)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (session_id)
-                DO UPDATE SET
-                    json_report = EXCLUDED.json_report,
-                    markdown_report = EXCLUDED.markdown_report,
-                    created_at = EXCLUDED.created_at
-                """,
-                session_id,
-                json.dumps(json_report, default=str),
-                markdown_report,
-                _now(),
-            )
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO reports (session_id, json_report, markdown_report, created_at)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (session_id)
+                    DO UPDATE SET
+                        json_report = EXCLUDED.json_report,
+                        markdown_report = EXCLUDED.markdown_report,
+                        created_at = EXCLUDED.created_at
+                    """,
+                    session_id,
+                    json.dumps(json_report, default=str),
+                    markdown_report,
+                    _now(),
+                )
+            except asyncpg.UndefinedTableError:
+                await self._ensure_schema()
+                await self.store_report(session_id, json_report, markdown_report)
 
     async def get_report(self, session_id: str) -> dict[str, Any] | None:
         """Get the final report for a session."""

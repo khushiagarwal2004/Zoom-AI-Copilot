@@ -45,6 +45,26 @@ CREATE TABLE IF NOT EXISTS participants (
     UNIQUE(session_id, participant_id)
 );
 
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS display_name TEXT;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS zoom_user_id TEXT;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_name = 'participants'
+          AND column_name = 'name'
+    ) THEN
+        EXECUTE 'UPDATE participants
+                 SET display_name = COALESCE(display_name, name, participant_id, ''Unknown'')
+                 WHERE display_name IS NULL';
+    ELSE
+        UPDATE participants
+        SET display_name = COALESCE(display_name, participant_id, 'Unknown')
+        WHERE display_name IS NULL;
+    END IF;
+END $$;
+
 -- ============================================================================
 -- Transcript Chunks Table
 -- ============================================================================

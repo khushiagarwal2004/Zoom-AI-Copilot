@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from re import Pattern
 from urllib.parse import quote_plus
 from dataclasses import dataclass, field
@@ -139,6 +140,30 @@ class ZoomBotService:
     def set_transcript_callback(self, callback: Callable) -> None:
         """Set callback for transcript processing."""
         self._on_transcript_callback = callback
+
+    @staticmethod
+    def _resolve_writable_path(path_value: str, fallback_name: str) -> Path:
+        """Resolve bot runtime paths without depending on a writable cwd."""
+        configured_path = Path(path_value).expanduser()
+        if configured_path.is_absolute():
+            configured_path.mkdir(parents=True, exist_ok=True)
+            return configured_path
+
+        candidates = [
+            Path(__file__).resolve().parents[2] / configured_path,
+            Path.cwd() / configured_path,
+            Path(tempfile.gettempdir()) / "ai-interview-copilot" / fallback_name,
+        ]
+        last_error: Exception | None = None
+        for candidate in candidates:
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                return candidate
+            except OSError as exc:
+                last_error = exc
+                logger.warning("Bot runtime path is not writable: %s (%s)", candidate, exc)
+
+        raise RuntimeError(f"Unable to create writable bot runtime path for {path_value}: {last_error}")
    
     async def join_meeting(
         self,
@@ -284,8 +309,10 @@ class ZoomBotService:
 
     async def _new_persistent_context(self, session_id: str | None = None):
         """Create a persistent browser context so Zoom login is reused."""
-        user_data_dir = Path(self._config.user_data_dir if self._config else ".playwright/zoom-bot")
-        user_data_dir.mkdir(parents=True, exist_ok=True)
+        user_data_dir = self._resolve_writable_path(
+            self._config.user_data_dir if self._config else ".playwright/zoom-bot",
+            "zoom-bot-profile",
+        )
         logger.info(
             "Playwright context settings: user_data_dir=%s headless=%s session_id=%s args=%s",
             user_data_dir,
@@ -368,16 +395,39 @@ class ZoomBotService:
             logger.info("Zoom persistent session already authenticated")
             return
 
-        await page.goto("https://zoom.us/signin", wait_until="domcontentloaded", timeout=30000)
-        email_selector = 'input[name="email"], input[type="email"], input#email'
-        password_selector = 'input[name="password"], input[type="password"], input#password'
-        await page.wait_for_selector(email_selector, timeout=20000)
-        await page.fill(email_selector, self._config.bot_email)
-        await page.fill(password_selector, self._config.bot_password)
-        await self._click_first_available(page, ['button[type="submit"]', 'button:has-text("Sign In")'], timeout=5000)
-        await page.wait_for_load_state("domcontentloaded", timeout=30000)
-        if "signin" in page.url or "login" in page.url:
-            raise RuntimeError("Zoom bot login did not complete; check BOT_EMAIL/BOT_PASSWORD or MFA settings")
+        await page.goto("https://zoom.us/signin", wait_until="domcontentloaded")
+
+        email = page.locator(email_selector)
+        await email.wait_for(state="visible")
+        await email.fill(self._config.bot_email)
+
+        # Click Continue / Next first
+        await self._click_first_available(
+            page,
+            [
+                'button[type="submit"]',
+                'button:has-text("Continue")',
+                'button:has-text("Next")',
+            ],
+            timeout=10000,
+        )
+
+        password = page.locator(password_selector)
+        await password.wait_for(state="visible", timeout=60000)
+        await page.screenshot(
+            path="data/zoom-debug/before_password.png",
+            full_page=True,
+        )
+        await password.fill(self._config.bot_password)
+
+        await self._click_first_available(
+            page,
+            [
+                'button[type="submit"]',
+                'button:has-text("Sign In")',
+            ],
+            timeout=10000,
+        )
 
     def _has_real_bot_credentials(self) -> bool:
         if not self._config:
@@ -909,7 +959,10 @@ class ZoomBotService:
         html: bool = False,
     ) -> None:
         try:
-            debug_dir = Path(self._config.debug_dir if self._config else "data/zoom-debug") / session_id
+            debug_dir = self._resolve_writable_path(
+                self._config.debug_dir if self._config else "data/zoom-debug",
+                "zoom-debug",
+            ) / session_id
             debug_dir.mkdir(parents=True, exist_ok=True)
             safe_label = re.sub(r"[^a-zA-Z0-9_.-]+", "-", label).strip("-")
             await self._log_page_snapshot(page, safe_label)
@@ -928,8 +981,10 @@ class ZoomBotService:
     async def _save_debug_artifacts(self, page, session_id: str, label: str) -> None:
         """Persist a screenshot and HTML page dump for failed joins."""
         try:
-            debug_dir = Path(self._config.debug_dir if self._config else "data/zoom-debug")
-            debug_dir = debug_dir / session_id
+            debug_dir = self._resolve_writable_path(
+                self._config.debug_dir if self._config else "data/zoom-debug",
+                "zoom-debug",
+            ) / session_id
             debug_dir.mkdir(parents=True, exist_ok=True)
             safe_label = re.sub(r"[^a-zA-Z0-9_.-]+", "-", label).strip("-")
             prefix = debug_dir / safe_label
@@ -1762,7 +1817,10 @@ class ZoomBotService:
         )
         if session.page:
             await self._save_debug_artifacts(session.page, session.session_id, "audio-capture-failed")
-            debug_dir = Path(self._config.debug_dir if self._config else "data/zoom-debug") / session.session_id
+            debug_dir = self._resolve_writable_path(
+                self._config.debug_dir if self._config else "data/zoom-debug",
+                "zoom-debug",
+            ) / session.session_id
             diagnostics_path = debug_dir / "audio-capture-failed-media.json"
             diagnostics_path.write_text(
                 json.dumps(await self._collect_media_diagnostics(session.page), indent=2, default=str),
@@ -1862,18 +1920,40 @@ class ZoomBotService:
             stt_service = get_stt_service()
             await stt_service.end_session(session.stt_session_id or session_id)
            
+            leave_clicked = False
+            leave_confirmed = False
+
             # Leave meeting via UI
             if session.page:
                 try:
-                    leave_button = await session.page.query_selector('button[aria-label="Leave"], button:has-text("Leave")')
-                    if leave_button:
-                        await leave_button.click()
+                    leave_clicked = await self._click_first_available(
+                        session.page,
+                        [
+                            'button[aria-label*="Leave" i]',
+                            'button:has-text("Leave")',
+                            '[aria-label*="Leave"][role="button"]',
+                        ],
+                        timeout=500,
+                    )
+                    if leave_clicked:
                         await asyncio.sleep(1)
-                        confirm_button = await session.page.query_selector('button:has-text("Leave Meeting")')
-                        if confirm_button:
-                            await confirm_button.click()
-                except:
-                    pass
+                        leave_confirmed = await self._click_first_available(
+                            session.page,
+                            [
+                                'button:has-text("Leave Meeting")',
+                                'button:has-text("Leave meeting")',
+                                '[role="button"]:has-text("Leave Meeting")',
+                                '[aria-label*="Leave Meeting" i]',
+                            ],
+                            timeout=500,
+                        )
+                        if not leave_confirmed:
+                            leave_confirmed = await self._click_leave_confirmation_by_dom(session.page)
+                        await asyncio.sleep(3)
+                    else:
+                        logger.warning("Leave button was not found for bot_session=%s", session_id)
+                except Exception as exc:
+                    logger.warning("Leave meeting UI cleanup failed for bot_session=%s: %s", session_id, exc)
            
             # Close browser
             await self._close_session_browser(session)
@@ -1885,6 +1965,8 @@ class ZoomBotService:
                 "audio_chunks_captured": session.audio_chunks_captured,
                 "transcript_segments": session.transcript_segments,
                 "duration_seconds": (datetime.now(timezone.utc) - session.started_at).total_seconds(),
+                "leave_clicked": leave_clicked,
+                "leave_confirmed": leave_confirmed,
             }
            
             del self._sessions[session_id]
@@ -1897,6 +1979,81 @@ class ZoomBotService:
         except Exception as e:
             logger.error(f"Error leaving meeting: {e}")
             return {"status": "error", "error": str(e)}
+
+    async def _click_leave_confirmation_by_dom(self, page) -> bool:
+        """Click Zoom's leave confirmation when Playwright text selectors miss it."""
+        pattern = r"^leave\s+meeting$|^leave$"
+        for target, frame_url in self._iter_page_and_frames(page):
+            try:
+                clicked = await target.evaluate(
+                    """
+                    (patternSource) => {
+                        const regex = new RegExp(patternSource, "i");
+                        const visible = (element) => {
+                            const style = window.getComputedStyle(element);
+                            const rect = element.getBoundingClientRect();
+                            return style.visibility !== "hidden" && style.display !== "none" && rect.width > 0 && rect.height > 0;
+                        };
+                        const candidates = Array.from(document.querySelectorAll('button,[role="button"],a'));
+                        for (const candidate of candidates) {
+                            if (!visible(candidate)) continue;
+                            const text = [
+                                candidate.innerText || '',
+                                candidate.textContent || '',
+                                candidate.getAttribute('aria-label') || '',
+                            ].join(' ').replace(/\\s+/g, ' ').trim();
+                            if (regex.test(text)) {
+                                candidate.click();
+                                return text;
+                            }
+                        }
+                        return null;
+                    }
+                    """,
+                    pattern,
+                )
+                if clicked:
+                    logger.info("Clicked Zoom leave confirmation by DOM frame=%s text=%s", frame_url, clicked)
+                    return True
+            except Exception:
+                logger.debug("Leave confirmation DOM scan missed frame=%s", frame_url)
+        return False
+
+    async def end_meeting_for_all(self, session_id: str) -> dict:
+        """Try to end the Zoom meeting from the bot UI, then clean up the bot."""
+        session = self._sessions.get(session_id)
+        if not session:
+            return {"status": "not_found", "session_id": session_id}
+
+        ended_for_all = False
+        if session.page:
+            try:
+                await self._click_first_available(
+                    session.page,
+                    [
+                        'button[aria-label*="End"], button:has-text("End")',
+                        'button[aria-label*="Leave"], button:has-text("Leave")',
+                    ],
+                    timeout=3000,
+                )
+                await asyncio.sleep(0.8)
+                ended_for_all = await self._click_first_available(
+                    session.page,
+                    [
+                        'button:has-text("End Meeting for All")',
+                        'button:has-text("End for All")',
+                        'button:has-text("End Meeting")',
+                    ],
+                    timeout=3000,
+                )
+                if ended_for_all:
+                    await asyncio.sleep(1)
+                    logger.info("Bot ended meeting for all via Zoom UI for %s", session_id)
+            except Exception as exc:
+                logger.warning("Bot UI end-meeting attempt failed for %s: %s", session_id, exc)
+
+        stats = await self.leave_meeting(session_id)
+        return {"ended_for_all": ended_for_all, **stats}
 
     async def _cancel_session_tasks(self, session: BotSession) -> None:
         tasks = [

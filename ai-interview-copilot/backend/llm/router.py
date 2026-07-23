@@ -366,13 +366,20 @@ class MockClient:
         
         # Generate mock responses based on system prompt keywords
         if "next question" in system.lower():
-            content = '{"next_question": "Can you describe a challenging project you led?", "reason": "Mock response"}'
+            recent = user.split("Recent conversation:", 1)[-1].strip().splitlines()[-1:] or ["the latest answer"]
+            topic = recent[0].split(":", 1)[-1].strip()[:80] or "the latest answer"
+            content = json.dumps({
+                "next_question": f"You mentioned {topic}; what measurable outcome did that produce?",
+                "reason": "Derived from the latest transcript context",
+            })
         elif "follow-up" in system.lower() or "probe" in system.lower():
-            content = '{"probe_worthy": true, "probe": "Can you elaborate on that?"}'
+            content = '{"probe_worthy": true, "probe": "What specific example best supports that answer?"}'
         elif "note" in system.lower():
             content = '{"note_worthy": true, "category": "strength", "note": "Mock note"}'
         elif "skill" in system.lower():
             content = '{"skill": "Leadership", "score": 0.85, "evidence": "Mock evidence"}'
+        elif "incorrect or wrong" in system.lower():
+            content = '{"has_incorrect_answer": false, "flags": [], "summary": "No clear wrong answer found."}'
         else:
             content = '{"mock": true}'
         

@@ -13,8 +13,10 @@ if sys.platform.startswith("win"):
  
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
  
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Request
@@ -143,6 +145,11 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+QUESTION_STATUS_PENDING = "Pending"
+QUESTION_STATUS_ASKED = "Asked / Check"
+QUESTION_STATUS_COMPLETED = "Completed"
+
+
 AGENT_EVENT_TYPES = {
     "question_gen": "suggestions",
     "followup": "followups",
@@ -229,11 +236,13 @@ def build_fallback_question(state: InterviewState, chunk: TranscriptChunk) -> Ag
 
     text = chunk.text.strip().lower()
     if chunk.role == SpeakerRole.CANDIDATE or chunk.speaker == SpeakerRole.CANDIDATE.value:
-        question = "Can you walk me through one specific example from that experience?"
+        topic = " ".join(chunk.text.strip().split()[:12]).rstrip(".,")
+        question = f"You mentioned {topic}; what concrete result or tradeoff came from that?"
     elif "introduce yourself" in text:
         question = "What project or achievement best represents your recent work?"
     else:
-        question = "Can you share more detail about your relevant experience for this role?"
+        role_hint = (state.context.job_description or "this role").strip().splitlines()[0][:80]
+        question = f"What should we probe next to assess fit for {role_hint}?"
 
     return AgentOutput(
         agent_name="question_gen",
@@ -244,6 +253,192 @@ def build_fallback_question(state: InterviewState, chunk: TranscriptChunk) -> Ag
             "reason": "LLM question generator did not return an output",
         },
     )
+
+
+def _normalize_question_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower().rstrip("?!."))
+
+
+QUESTION_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "be",
+    "can",
+    "could",
+    "do",
+    "for",
+    "in",
+    "is",
+    "me",
+    "of",
+    "please",
+    "tell",
+    "the",
+    "this",
+    "to",
+    "what",
+    "would",
+    "you",
+    "your",
+}
+
+
+def _question_tokens(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", _normalize_question_text(text))
+        if len(token) > 2 and token not in QUESTION_STOPWORDS
+    }
+
+
+def _is_question(text: str) -> bool:
+    normalized = text.strip().lower()
+    if "?" in normalized:
+        return True
+    return normalized.startswith(
+        (
+            "can you ",
+            "could you ",
+            "would you ",
+            "what ",
+            "when ",
+            "where ",
+            "why ",
+            "how ",
+            "do you ",
+            "did you ",
+            "are you ",
+            "have you ",
+            "tell me ",
+            "walk me ",
+            "describe ",
+        )
+    )
+
+
+def _is_mandatory_question(question: str, mandatory_questions: list[str]) -> bool:
+    normalized = _normalize_question_text(question)
+    question_tokens = _question_tokens(question)
+    for mandatory in mandatory_questions:
+        mandatory_normalized = _normalize_question_text(mandatory)
+        if (
+            normalized == mandatory_normalized
+            or mandatory_normalized in normalized
+            or normalized in mandatory_normalized
+        ):
+            return True
+        mandatory_tokens = _question_tokens(mandatory)
+        if mandatory_tokens and question_tokens:
+            overlap = len(question_tokens & mandatory_tokens) / max(len(mandatory_tokens), 1)
+            if overlap >= 0.5:
+                return True
+    return False
+
+
+def _question_already_covered(question: str, state: InterviewState) -> bool:
+    normalized = _normalize_question_text(question)
+    if not normalized:
+        return True
+    covered = {_normalize_question_text(q) for q in state.asked_questions}
+    covered.update(
+        _normalize_question_text(chunk.text)
+        for chunk in state.transcript
+        if chunk.speaker == SpeakerRole.RECRUITER.value and _is_question(chunk.text)
+    )
+    covered.update(
+        _normalize_question_text(output.payload.get("next_question", ""))
+        for output in state.agent_log
+        if output.agent_name == "question_gen"
+    )
+    return normalized in covered
+
+
+def _filter_agent_output(output: AgentOutput, state: InterviewState) -> AgentOutput | None:
+    if output.agent_name == "question_gen":
+        question = output.payload.get("next_question")
+        if not question or _question_already_covered(question, state):
+            return None
+    if output.agent_name == "followup":
+        probe = output.payload.get("probe")
+        if probe and _question_already_covered(probe, state):
+            return None
+    return output
+
+
+def build_mandatory_statuses(state: InterviewState) -> dict[str, str]:
+    statuses = {question: QUESTION_STATUS_PENDING for question in state.context.mandatory_hr_questions}
+    transcript = state.transcript
+    for index, chunk in enumerate(transcript):
+        if chunk.speaker != SpeakerRole.RECRUITER.value or not _is_question(chunk.text):
+            continue
+        for mandatory in state.context.mandatory_hr_questions:
+            if _is_mandatory_question(chunk.text, [mandatory]):
+                statuses[mandatory] = QUESTION_STATUS_ASKED
+                if any(
+                    later.speaker == SpeakerRole.CANDIDATE.value and later.text.strip()
+                    for later in transcript[index + 1 :]
+                ):
+                    statuses[mandatory] = QUESTION_STATUS_COMPLETED
+    return statuses
+
+
+async def record_recruiter_question(state: InterviewState, chunk: TranscriptChunk) -> InterviewState:
+    if chunk.speaker != SpeakerRole.RECRUITER.value or not _is_question(chunk.text):
+        return state
+    normalized_existing = {_normalize_question_text(q) for q in state.asked_questions}
+    if _normalize_question_text(chunk.text) in normalized_existing:
+        return state
+    store = await get_store()
+    await store.mark_question_asked(state.session_id, chunk.text)
+    try:
+        await db.add_asked_question(
+            state.session_id,
+            chunk.text,
+            was_mandatory=_is_mandatory_question(chunk.text, state.context.mandatory_hr_questions),
+        )
+    except Exception as db_err:
+        logger.warning("Asked question database persist failed: %s", db_err)
+    updated = await store.get(state.session_id)
+    return updated or state
+
+
+async def generate_report_background(session_id: str, state: InterviewState) -> None:
+    """Generate, store, upload, and broadcast the final report after disconnect."""
+    try:
+        logger.info("Background report generation starting session=%s", session_id)
+        from reporting import generate_and_store_report
+
+        report = await generate_and_store_report(state)
+        await publish_session_event(
+            session_id,
+            {
+                "type": "report",
+                "status": "stored",
+                "session_id": session_id,
+                "report": report["json"],
+                "report_json_path": report.get("json_path"),
+                "report_url": f"/sessions/{session_id}/report",
+                "report_upload": report.get("upload"),
+            },
+        )
+        logger.info(
+            "Background report generation completed session=%s json_path=%s upload=%s",
+            session_id,
+            report.get("json_path"),
+            report.get("upload"),
+        )
+        remove_speaker_manager(session_id)
+    except Exception as exc:
+        logger.exception("Background report generation failed session=%s", session_id)
+        try:
+            await publish_session_event(
+                session_id,
+                {"type": "report", "status": "failed", "error": str(exc)},
+            )
+        except Exception:
+            logger.exception("Failed to broadcast report failure session=%s", session_id)
  
  
 # =========================================================================
@@ -333,7 +528,7 @@ async def get_session(session_id: str) -> InterviewState:
  
  
 @app.delete("/sessions/{session_id}")
-async def end_session(session_id: str) -> dict:
+async def end_session(session_id: str, background_tasks: BackgroundTasks) -> dict:
     """End a session and clean up resources."""
     try:
         store = await get_store()
@@ -341,23 +536,84 @@ async def end_session(session_id: str) -> dict:
         if state is None:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        state = await store.update_session_state(session_id, SessionStatus.ENDED)
-        await db.update_session_status(session_id, SessionStatus.ENDED.value)
+        bot_session_id = state.metadata.get("bot_session_id") if state.metadata else None
+        meeting_end = {"attempted": False, "succeeded": False, "method": None}
+        if state.meeting_id:
+            meeting_end["attempted"] = True
+            try:
+                from zoom.client import get_zoom_client
 
-        from reporting import generate_and_store_report
-        report = await generate_and_store_report(state)
+                zoom_client = get_zoom_client()
+                if zoom_client.is_configured:
+                    end_result = await zoom_client.end_meeting(state.meeting_id)
+                    meeting_end["succeeded"] = True
+                    meeting_end["method"] = "zoom_api"
+                    meeting_end["response"] = end_result
+                else:
+                    meeting_end["error"] = "Zoom API is not configured"
+            except Exception as zoom_err:
+                meeting_end["error"] = str(zoom_err)
+                if hasattr(zoom_err, "status_code"):
+                    meeting_end["status_code"] = getattr(zoom_err, "status_code")
+                if hasattr(zoom_err, "response"):
+                    meeting_end["response"] = getattr(zoom_err, "response")
+                logger.exception("Failed to end Zoom meeting %s", state.meeting_id)
+
+        if bot_session_id:
+            try:
+                from zoom.bot_service import get_bot_service
+
+                bot_service = get_bot_service()
+                if meeting_end["attempted"] and not meeting_end["succeeded"]:
+                    bot_end = await bot_service.end_meeting_for_all(bot_session_id)
+                    meeting_end["bot_ui"] = bot_end
+                    if bot_end.get("ended_for_all"):
+                        meeting_end["succeeded"] = True
+                        meeting_end["method"] = "bot_ui"
+                else:
+                    await bot_service.leave_meeting(bot_session_id)
+            except Exception as bot_err:
+                logger.warning("Bot cleanup failed during session end: %s", bot_err)
+
+        if meeting_end["attempted"] and not meeting_end["succeeded"]:
+            logger.error(
+                "Disconnect did not end Zoom meeting session=%s meeting_id=%s result=%s",
+                session_id,
+                state.meeting_id,
+                meeting_end,
+            )
+
+        metadata = {
+            **state.metadata,
+            "meeting_end": meeting_end,
+            "bot_in_meeting": False,
+            "report_status": "queued",
+        }
+        state = await store.update_session_state(session_id, SessionStatus.ENDED, metadata=metadata)
+        await db.update_session_status(session_id, SessionStatus.ENDED.value)
 
         await publish_session_event(
             session_id,
-            {"type": "report", "report": report["json"]},
+            {
+                "type": "disconnect",
+                "status": SessionStatus.ENDED.value,
+                "meeting_end": meeting_end,
+                "report_status": "queued",
+                "report_url": f"/sessions/{session_id}/report",
+            },
         )
 
-        if isinstance(store, RedisSessionStore):
-            await store.delete_session(session_id)
-        remove_speaker_manager(session_id)
+        background_tasks.add_task(generate_report_background, session_id, state)
        
         logger.info(f"Ended session {session_id}")
-        return {"status": SessionStatus.ENDED.value, "session_id": session_id, "report_stored": True}
+        return {
+            "status": SessionStatus.ENDED.value,
+            "session_id": session_id,
+            "meeting_end": meeting_end,
+            "report_status": "queued",
+            "report_url": f"/sessions/{session_id}/report",
+            "report_stored": False,
+        }
        
     except Exception as e:
         logger.error(f"Failed to end session: {e}")
@@ -371,6 +627,74 @@ async def list_sessions(status: str | None = None) -> list[dict]:
         return await db.list_sessions(status=status)
     except Exception as e:
         logger.error(f"Failed to list sessions: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/sessions/{session_id}/report")
+async def get_session_report(session_id: str) -> dict:
+    """Return the final JSON report after it has been generated."""
+    try:
+        report = await db.get_report(session_id)
+        if report and report.get("json_report"):
+            return {
+                "status": "ready",
+                "session_id": session_id,
+                "created_at": report.get("created_at"),
+                "json_report": report["json_report"],
+                "markdown_report": report.get("markdown_report"),
+            }
+
+        path = Path(settings.report_output_dir) / f"{session_id}.json"
+        if path.exists():
+            return {
+                "status": "ready",
+                "session_id": session_id,
+                "json_path": str(path),
+                "json_report": json.loads(path.read_text(encoding="utf-8")),
+            }
+
+        return {
+            "status": "pending",
+            "session_id": session_id,
+            "message": "Report has not been generated yet. Try again in a few seconds.",
+        }
+    except Exception as e:
+        logger.error("Failed to fetch report for session %s: %s", session_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/sessions/{session_id}/suggestions/select")
+async def select_suggested_question(session_id: str, request: Request) -> dict:
+    """Record that the recruiter selected an AI-suggested question."""
+    try:
+        payload = await request.json()
+        question = str(payload.get("question") or "").strip()
+        if not question:
+            raise HTTPException(status_code=400, detail="question is required")
+
+        store = await get_store()
+        state = await store.get(session_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        selected = list(state.metadata.get("selected_suggested_questions", []))
+        if question not in selected:
+            selected.append(question)
+        metadata = {
+            **state.metadata,
+            "selected_suggested_questions": selected[-50:],
+        }
+        await store.update_session_state(session_id, state.status, metadata=metadata)
+        await publish_session_event(
+            session_id,
+            {"type": "suggestion_selected", "question": question},
+        )
+        logger.info("Suggested question selected session=%s question=%s", session_id, question[:120])
+        return {"status": "recorded", "question": question}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to record selected suggestion: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
  
  
@@ -413,6 +737,7 @@ async def ingest_transcript(
         )
 
         state = await store.append_transcript(chunk)
+        state = await record_recruiter_question(state, chunk)
 
         # Keep state in STREAMING once transcript starts flowing.
         if state.status not in {SessionStatus.STREAMING, SessionStatus.ENDED, SessionStatus.FAILED}:
@@ -456,6 +781,9 @@ async def ingest_transcript(
         for output in outputs:
             if output is None:
                 continue
+            output = _filter_agent_output(output, state)
+            if output is None:
+                continue
             state = await store.apply_agent_output(output)
             try:
                 await persist_agent_output(output)
@@ -483,7 +811,11 @@ async def ingest_transcript(
 
         await publish_session_event(
             session_id,
-            {"type": "state_snapshot", "state": state.model_dump(mode="json")},
+            {
+                "type": "state_snapshot",
+                "state": state.model_dump(mode="json"),
+                "mandatory_statuses": build_mandatory_statuses(state),
+            },
         )
 
         logger.info(f"Processed transcript chunk for {session_id}, {len(outputs)} agent outputs")
@@ -515,7 +847,14 @@ async def ws_endpoint(websocket: WebSocket, session_id: str) -> None:
    
     # Send current state immediately
     await websocket.send_text(
-        json.dumps({"type": "state_snapshot", "state": state.model_dump()}, default=str)
+        json.dumps(
+            {
+                "type": "state_snapshot",
+                "state": state.model_dump(),
+                "mandatory_statuses": build_mandatory_statuses(state),
+            },
+            default=str,
+        )
     )
    
     try:
@@ -971,13 +1310,19 @@ async def bot_leave_meeting(bot_session_id: str) -> dict:
             store = await get_store()
             state = await store.get(session.interview_session_id)
             if state and state.status not in {SessionStatus.ENDED, SessionStatus.FAILED}:
-                state = await store.update_session_state(session.interview_session_id, SessionStatus.ENDED)
-                await db.update_session_status(session.interview_session_id, SessionStatus.ENDED.value)
-                from reporting import generate_and_store_report
-                report = await generate_and_store_report(state)
+                metadata = {**state.metadata, "bot_in_meeting": False, "bot_left_at": datetime.now(timezone.utc).isoformat()}
+                state = await store.update_session_state(
+                    session.interview_session_id,
+                    state.status,
+                    metadata=metadata,
+                )
                 await publish_session_event(
                     session.interview_session_id,
-                    {"type": "report", "report": report["json"]},
+                    {
+                        "type": "bot_left",
+                        "state": state.model_dump(mode="json"),
+                        "stats": stats,
+                    },
                 )
        
         return {"status": "left", **stats}

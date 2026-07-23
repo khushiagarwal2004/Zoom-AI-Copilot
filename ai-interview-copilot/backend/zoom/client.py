@@ -21,6 +21,15 @@ from zoom.auth import ZoomAuth, get_zoom_auth
 logger = logging.getLogger(__name__)
 
 
+class ZoomAPIError(RuntimeError):
+    """Structured Zoom API failure for user-visible diagnostics."""
+
+    def __init__(self, message: str, *, status_code: int | None = None, response: Any = None):
+        self.status_code = status_code
+        self.response = response
+        super().__init__(message)
+
+
 class ZoomClient:
     """
     Zoom API client for meeting management.
@@ -64,14 +73,33 @@ class ZoomClient:
         
         url = f"{self.BASE_URL}{path}"
         
-        response = await client.request(
-            method,
-            url,
-            headers=headers,
-            **kwargs,
-        )
-        
-        response.raise_for_status()
+        logger.info("Zoom API request starting method=%s path=%s", method, path)
+        response = await client.request(method, url, headers=headers, **kwargs)
+
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail: Any
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = response.text[:1000]
+            logger.error(
+                "Zoom API request failed method=%s path=%s status=%s response=%s",
+                method,
+                path,
+                response.status_code,
+                detail,
+            )
+            raise ZoomAPIError(
+                f"Zoom API {method} {path} failed with HTTP {response.status_code}",
+                status_code=response.status_code,
+                response=detail,
+            ) from exc
+
+        logger.info("Zoom API request succeeded method=%s path=%s", method, path)
+        if not response.content:
+            return {}
         return response.json()
     
     # =========================================================================
@@ -261,7 +289,12 @@ class ZoomClient:
     # =========================================================================
     
     async def end_meeting(self, meeting_id: str) -> dict[str, Any]:
-        """End a meeting."""
+        """End a live meeting for all participants.
+
+        Requires the OAuth app/user to have permission to manage the meeting.
+        Zoom rejects this call when the app is not authorized for the host or
+        lacks the required meeting write/admin scope.
+        """
         return await self._request("PUT", f"/meetings/{meeting_id}/status", json={"action": "end"})
     
     # =========================================================================

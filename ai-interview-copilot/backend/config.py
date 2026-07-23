@@ -89,7 +89,7 @@ class Settings(BaseSettings):
     bot_password: str = ""
     bot_name: str = "Eazy Recruit Bot"
     bot_user_data_dir: str = ".playwright/zoom-bot"
-    bot_headless: bool = True
+    bot_headless: bool = False
     bot_login_required: bool = False
     bot_debug_dir: str = "data/zoom-debug"
     # TEMP DEBUG SETTINGS: keep Playwright join runs short while diagnosing Zoom UI.
@@ -123,6 +123,8 @@ class Settings(BaseSettings):
     # =========================================================================
     agent_timeout_seconds: int = 30
     transcript_window_size: int = 50
+    report_output_dir: str = "data/reports"
+    report_upload_endpoint: str = ""
 
     # =========================================================================
     # Computed Properties

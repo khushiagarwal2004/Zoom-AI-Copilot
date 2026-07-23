@@ -303,21 +303,32 @@ class RedisSessionStore:
                 probe = output.payload.get("probe")
                 if probe:
                     probes_key = f"session:{output.session_id}:followup_probes"
-                    await client.lpush(probes_key, probe)
-                    await client.ltrim(probes_key, 0, 9)  # Keep last 10
-                    await client.expire(probes_key, SESSION_TTL)
+                    existing = await client.lrange(probes_key, 0, -1)
+                    normalized_existing = {p.strip().lower() for p in existing}
+                    if probe.strip().lower() not in normalized_existing:
+                        await client.lpush(probes_key, probe)
+                        await client.ltrim(probes_key, 0, 9)  # Keep last 10
+                        await client.expire(probes_key, SESSION_TTL)
 
         elif output.agent_name == "notes":
             note = output.payload.get("note")
             category = output.payload.get("category", "general")
             if note:
                 notes_key = f"session:{output.session_id}:notes"
-                await client.lpush(notes_key, json.dumps({
-                    "category": category,
-                    "text": note,  # Frontend expects "text" key
-                    "created_at": now.isoformat(),
-                }))
-                await client.expire(notes_key, SESSION_TTL)
+                existing_raw = await client.lrange(notes_key, 0, 20)
+                existing_notes = []
+                for raw in existing_raw:
+                    try:
+                        existing_notes.append(json.loads(raw).get("text", ""))
+                    except Exception:
+                        continue
+                if note.strip().lower() not in {n.strip().lower() for n in existing_notes}:
+                    await client.lpush(notes_key, json.dumps({
+                        "category": category,
+                        "text": note,  # Frontend expects "text" key
+                        "created_at": now.isoformat(),
+                    }))
+                    await client.expire(notes_key, SESSION_TTL)
 
         elif output.agent_name == "skill_scoring":
             # Store skills assessment in Redis for quick access
@@ -532,18 +543,22 @@ class InMemorySessionStore:
                 if output.payload.get("probe_worthy") or output.payload.get("probe"):
                     probe = output.payload.get("probe")
                     if probe:
-                        state.followup_probes.append(probe)
-                        state.followup_probes = state.followup_probes[-10:]
+                        existing = {p.strip().lower() for p in state.followup_probes}
+                        if probe.strip().lower() not in existing:
+                            state.followup_probes.append(probe)
+                            state.followup_probes = state.followup_probes[-10:]
 
             elif output.agent_name == "notes":
                 note = output.payload.get("note")
                 if note:
-                    state.notes.append(
-                        {
-                            "category": output.payload.get("category", "general"),
-                            "text": note,  # Frontend expects "text" key
-                        }
-                    )
+                    existing = {n.get("text", "").strip().lower() for n in state.notes}
+                    if note.strip().lower() not in existing:
+                        state.notes.append(
+                            {
+                                "category": output.payload.get("category", "general"),
+                                "text": note,  # Frontend expects "text" key
+                            }
+                        )
 
             state.updated_at = _now()
             self._maybe_persist(state)

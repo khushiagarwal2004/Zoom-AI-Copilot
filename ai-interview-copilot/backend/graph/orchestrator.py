@@ -241,13 +241,15 @@ def should_run_fast_agents(state: GraphState) -> Literal["run", "skip"]:
 
 
 def should_run_reasoning_agents(state: GraphState) -> Literal["run", "skip"]:
-    """Run reasoning agents every 2-3 finalized candidate responses."""
+    """Run reasoning agents after meaningful finalized candidate answers."""
     interview_state = state["interview_state"]
-    candidate_responses = [
-        chunk for chunk in interview_state.transcript if chunk.speaker == "candidate"
-    ]
-
-    if len(candidate_responses) >= 2 and len(candidate_responses) % 3 == 0:
+    latest = interview_state.transcript[-1] if interview_state.transcript else None
+    if (
+        latest
+        and latest.speaker == "candidate"
+        and latest.is_final
+        and len(latest.text.split()) >= 8
+    ):
         return "run"
     return "skip"
 

@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -332,6 +333,22 @@ class ZoomBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(urls[0], "https://zoom.us/j/93686925026?pwd=999153")
         self.assertIn("https://app.zoom.us/wc/93686925026/join?pwd=999153", urls)
         self.assertIn("https://zoom.us/wc/93686925026/join?pwd=999153", urls)
+
+    def test_resolve_writable_path_falls_back_when_playwright_dir_is_read_only(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            original_mkdir = Path.mkdir
+
+            def fake_mkdir(path, *args, **kwargs):
+                normalized = str(path).replace("\\", "/")
+                if normalized.endswith(".playwright/zoom-bot"):
+                    raise OSError(30, "Read-only file system")
+                return original_mkdir(path, *args, **kwargs)
+
+            with patch("zoom.bot_service.tempfile.gettempdir", return_value=temp_dir):
+                with patch.object(Path, "mkdir", fake_mkdir):
+                    resolved = ZoomBotService._resolve_writable_path(".playwright/zoom-bot", "zoom-bot-profile")
+
+            self.assertEqual(resolved, Path(temp_dir) / "ai-interview-copilot" / "zoom-bot-profile")
 
     async def test_capture_audio_starts_stt_with_interview_session(self):
         calls = []

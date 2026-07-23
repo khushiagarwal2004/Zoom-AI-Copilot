@@ -21,14 +21,26 @@ best next question to ask.
 
 Rules:
 - Do not repeat a question that has already been asked.
+- Do not suggest a question that already appears in the recent transcript.
 - Prefer questions that probe gaps between the resume and the job description.
+- Ground the question in the candidate's actual answers and the role context.
 - Keep the question concise (one sentence).
 
 Respond with ONLY a JSON object: {"next_question": "...", "reason": "..."}
 """
 
 
-def run(state: InterviewState) -> AgentOutput:
+def should_run(state: InterviewState) -> bool:
+    if not state.transcript:
+        return False
+    last = state.transcript[-1]
+    return last.speaker == "candidate" and last.is_final and len(last.text.split()) >= 5
+
+
+def run(state: InterviewState) -> AgentOutput | None:
+    if not should_run(state):
+        return None
+
     start = time.monotonic()
 
     recent_transcript = "\n".join(
